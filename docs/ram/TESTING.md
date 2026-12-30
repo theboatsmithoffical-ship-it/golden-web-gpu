@@ -1,10 +1,9 @@
 # RAM v1: loopback and two-host acceptance
 
-Run in order: **A starts the coordinator, B opts in, A runs the requester**.
-For loopback, use three terminals on one machine. For remote acceptance, A and B
-must be distinct physical machines; run the only provider on B. A loopback pass
-does not establish two-host operation. These are instructions and expected
-outcomes, not recorded test results.
+For manual runs: **A starts the coordinator, B opts in, A runs the requester**.
+For remote acceptance, use distinct physical machines and run the only provider
+on B. Loopback cannot establish two-host operation. These are instructions and
+expected outcomes, not recorded test results.
 
 Obtain the provider owner's explicit consent for the cap, duration and stop test.
 The owner can press Ctrl+C at any time. Use disposable, non-sensitive bytes:
@@ -15,8 +14,8 @@ loss can destroy all objects. No swap, shared pointers or durable storage.
 
 Use the same integrated M4 revision on both hosts. Examples use Bash from the
 repo root, Node 24 with `node:sqlite`, npm, stable Rust/Cargo, OpenSSL and curl.
-Synchronize clocks (signed requests allow 60 seconds of skew). Record the host
-roles, OS, CPU, RAM, network, revision, versions and exact commands.
+Synchronize clocks closely: signatures allow 60 seconds of skew but provider
+reports must be less than 25 seconds old.
 
 ```bash
 git rev-parse HEAD
@@ -45,7 +44,27 @@ npm run secret-scan
 
 Use fresh, unprivileged shells without inherited `GW_*` settings. Never use
 HTTP, redirects, `--insecure`, `GW_TLS_INSECURE` or disabled Node TLS verification.
-In **each** terminal set `umask 077` and choose one block below. Create the new
+
+### Automated loopback (one terminal, after build)
+
+```bash
+node scripts/ram-loopback.mjs
+# Optional: repeat the demo and add a local benchmark (sizes in bytes)
+node scripts/ram-loopback.mjs --benchmark --warmups 1 --runs 5 --sizes 65536,1048576
+```
+
+Each invocation starts its own HTTPS coordinator with a volatile in-memory
+database, temporary credentials and a pinned RAM-only worker (default 32 MiB).
+Require `verified: true`, zero reserved/used/staged bytes in `before` and
+`after-demo-release` (also `after-benchmark-release` if requested), then
+`phase: retired`, `active: false` and exit 0. The launcher requests graceful
+worker shutdown and checks retirement **before** closing the coordinator.
+
+### Manual loopback or two-host run
+
+Open three terminals on A (coordinator, requester, read-only observer) and one
+on B (worker). For manual loopback use all four on one machine. In **each**
+terminal set `umask 077` and choose one block below. Create the new
 `LAB` directory **once per machine** with `mkdir -m 700 "$LAB"`. Keep it outside
 the checkout. On Windows use an owner-only parent ACL; Unix modes alone do not
 restrict inherited Windows permissions.
@@ -85,6 +104,13 @@ Use distinct principals per requester. Neither a legacy compute job nor
 of version control, terminal output and evidence bundles.
 
 ## 3. A: start one HTTPS coordinator
+
+Optional: in the coordinator shell run `export GW_RAM_MAX_REQUESTER_BYTES=8388608`
+before `npm start` to allow up to 8 MiB per authenticated principal. Pending and
+active reservations count together across all its jobs and providers. Use a
+positive decimal safe integer in bytes (no leading zeros; default and maximum
+`9007199254740991`). Invalid values prevent startup; excess requests return
+`CAPACITY`. The largest examples below need 8 MiB free within this budget.
 
 **Loopback only:** with `openssl` on PATH, generate a one-day self-signed
 certificate in the fresh lab. Both clients will trust that exact certificate.
@@ -133,10 +159,12 @@ node src/worker.mjs --ram-only --ram --ram-mb 64 --ram-bin "$BIN" \
 
 Require explicit `--ram` and a positive `--ram-mb` cap; `--ram-only` excludes
 compute tasks. The 64 MiB cap is a ceiling, not a guaranteed offer. Keep host
-headroom (default `--ram-min-free-mb 512`). If pressured or unavailable, wait
-for a fresh healthy report instead of lowering safeguards. Wait for provider
-readiness and relay only the public worker ID to A. On restart **omit
-`--register`** and keep the same origin, CA, credentials and opt-in flags.
+headroom (default `--ram-min-free-mb 512`). Under pressure wait for a healthy
+report instead of lowering safeguards. Wait for `RAM provider <id> ready` and
+give A only that public ID. A pause, schedule cutoff or lowered owner limits
+can withdraw RAM and destroy objects. Resuming compute does not restore sharing.
+After withdrawal, restart explicitly with consent and eligible limits: repeat
+the command with the same origin, CA and credentials, **omitting `--register`**.
 
 ## 5. A: verify the pinned round trip
 
@@ -149,20 +177,27 @@ export GW_RAM_KEY_ID=demo_key GW_RAM_PRIVATE_KEY="$LAB/requester/requester.pem"
 export GW_RAM_JOB_ID=demo_job GW_RAM_WORKER_ID='replace-with-B-worker-id'
 ```
 
-As the **coordinator operator**, take a read-only snapshot before and after each
-run. This isolated database should have only B. Record fresh samples; a missing
-row or an old sample is not proof of cleanup.
+In A's **observer terminal**, define `snapshot` and run it before and after each
+command. Require only B, `active: 1` and `fresh: true` while serving. Inactive
+rows retain old telemetry; use them to check retirement, not current usage.
 
 ```bash
+snapshot() {
 node --input-type=module - "$LAB/coordinator.db" <<'JS'
 import { DatabaseSync } from 'node:sqlite';
 const db = new DatabaseSync(process.argv[2], { readOnly: true });
-for (const { worker_id, telemetry } of db.prepare('SELECT worker_id, telemetry FROM ram_providers').all()) {
+for (const { worker_id, boot_id, active, fresh_until, telemetry } of db.prepare(
+  'SELECT worker_id, boot_id, active, fresh_until, telemetry FROM ram_providers').all()) {
   const { sampledAt, capacityBytes, contributableBytes, reservedBytes, usedBytes, stagedBytes, pressure } = JSON.parse(telemetry);
-  console.log({ worker_id, sampledAt, capacityBytes, contributableBytes, reservedBytes, usedBytes, stagedBytes, pressure });
+  console.log({ worker_id, boot_id, active, fresh: !!active && Date.now() < fresh_until,
+    sampledAt, capacityBytes, contributableBytes, reservedBytes, usedBytes, stagedBytes, pressure });
 }
+console.log('Last lease:', db.prepare(`SELECT worker_id, boot_id, bytes, status FROM ram_allocations
+  ORDER BY created_at DESC, rowid DESC LIMIT 1`).get());
 db.close();
 JS
+}
+snapshot
 ```
 
 In the **requester** terminal, the first command must exit nonzero (`FORBIDDEN`)
@@ -173,9 +208,10 @@ GW_RAM_JOB_ID=ungranted node scripts/ram-demo.mjs
 GW_RAM_DEMO_BYTES=614400 node scripts/ram-demo.mjs
 ```
 
-The demo requests twice the payload (1,228,800 bytes), creates 600 KiB in
-256 + 256 + 88 KiB chunks, verifies a read, patches 32 bytes across the first
-boundary, verifies the new read and metadata generation, deletes and releases.
+The demo requests a 240-second lease for **614,432 bytes** (614,400 payload +
+32 patch staging). It creates 600 KiB in 256 + 256 + 88 KiB chunks, verifies a
+read, patches across the first boundary, verifies the new read and metadata
+generation, deletes and releases. Check the last lease for `status: released`.
 Require B's `workerId`, `bytes: 614400`, `verified: true`, `timingsMs` including
 delete and release, and these SHA-256 values for that input:
 
@@ -195,16 +231,18 @@ separate test evidence for these [plan gates](PLAN.md) or mark them unverified.
 node scripts/ram-benchmark.mjs --topology "$TOPOLOGY" --warmups 3 --runs 30 --sizes 65536,1048576,8388608
 ```
 
-Save the methodology line and a JSON result per size. Require only B in
+Each benchmark cycle requests a fresh 240-second lease for just the payload
+size. Save the methodology line and a JSON result per size. Require only B in
 `workerIds`, 30 `verifiedRuns` per size, zero exit and cleanup. Record local
 buffer-copy and sequential HTTPS median/p95 latency, useful MiB/s for create/get,
 requester CPU/RSS snapshots and any failures. `--topology` is an operator label;
 keep the two hosts' independent logs and times. Do not infer peak RSS or remote
 operation from the label or a local copy measurement.
 
-For a separate loss check, keep A running. Run the following on A. After the
-creation message, sample the counters (8 MiB reserved, 600 KiB used, zero staged),
-then have B press Ctrl+C and confirm the worker and child exit before the read.
+For a separate loss check, keep the coordinator running. In A's requester
+terminal run the following. After the creation message, run `snapshot` on A
+(8 MiB reserved, 600 KiB used, zero staged), then have B press Ctrl+C and
+confirm the worker and child exit before the read.
 
 ```bash
 node --input-type=module <<'JS'
@@ -228,10 +266,18 @@ await withRamClient(async client => {
 JS
 ```
 
-Expect a failed read after the confirmed stop (e.g. `STALE`, `NOT_FOUND` or
-`UNAVAILABLE`), never bytes. Record the error and timing. A timeout alone is
-inconclusive. With renewed consent, restart B without `--register`, confirm the
-same worker ID and fresh zero counters, and rerun the pinned demo on a new lease.
-Stop B, then stop A. Remove the lab-only credentials, test database and temporary
-network rule after collecting sanitized evidence. Leave RAM disabled outside
-the test by removing the opt-in settings.
+Immediately run `snapshot` again: expect `active: 0` and the interrupted lease
+`lost`. Expect the read to fail (`STALE`), never return bytes. A timeout alone
+is inconclusive. With renewed consent, restart B without `--register`, confirm
+the same worker ID, a new `boot_id` and fresh zero counters, then rerun the
+pinned demo. Stop B and check retirement before stopping A.
+
+### Evidence checklist
+
+- [ ] Consent, topology, host roles, hardware, OS, network, revision, tool versions and commands.
+- [ ] TLS checks on A and B, B's ready ID matching requester output, and the denied job.
+- [ ] Hashes, lease bytes, before/after counters, benchmark JSON, exit codes and failures.
+- [ ] Timed stop, failed read, retirement and restart evidence; mark unrun checks explicitly.
+
+Keep sanitized evidence only. Remove lab credentials, database and temporary
+network rule, and clear the opt-in settings.
