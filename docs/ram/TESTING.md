@@ -12,10 +12,14 @@ loss can destroy all objects. No swap, shared pointers or durable storage.
 
 ## 1. Prepare the lab
 
-Use the same integrated M4 revision on both hosts. Examples use Bash from the
+Use the same integrated M7 revision on both consenting hosts. Compare the
+`git rev-parse HEAD` outputs before starting. Examples use Bash from the
 repo root, Node 24 with `node:sqlite`, npm, stable Rust/Cargo, OpenSSL and curl.
 Synchronize clocks closely: signatures allow 60 seconds of skew but provider
 reports must be less than 25 seconds old.
+
+This run uses a RAM-only provider. See [mixed scheduling](SCHEDULING.md) and
+[checkpoint recovery](CHECKPOINTS.md) for the separate compute exercises.
 
 ```bash
 git rev-parse HEAD
@@ -227,6 +231,17 @@ separate test evidence for these [plan gates](PLAN.md) or mark them unverified.
 
 ## 6. Measure, then exercise owner stop
 
+In A's requester terminal, keep B pinned and run the command for your setup.
+For **two physical hosts**, `--network` is required. Replace `wired-lan` with
+a short, non-sensitive label for the actual network between A and B.
+
+```bash
+npm run ram:benchmark -- --topology remote --network wired-lan --warmups 3 --runs 30 --sizes 65536,1048576,8388608 --concurrency 1
+```
+
+For **manual loopback** (`TOPOLOGY=loopback`), the network label defaults to
+`loopback`:
+
 ```bash
 node scripts/ram-benchmark.mjs --topology "$TOPOLOGY" --warmups 3 --runs 30 --sizes 65536,1048576,8388608
 ```
@@ -235,9 +250,9 @@ Each benchmark cycle requests a fresh 240-second lease for just the payload
 size. Save the methodology line and a JSON result per size. Require only B in
 `workerIds`, 30 `verifiedRuns` per size, zero exit and cleanup. Record local
 buffer-copy and sequential HTTPS median/p95 latency, useful MiB/s for create/get,
-requester CPU/RSS snapshots and any failures. `--topology` is an operator label;
-keep the two hosts' independent logs and times. Do not infer peak RSS or remote
-operation from the label or a local copy measurement.
+requester CPU and peak RSS, and any failures. See [operations](OPERATIONS.md)
+for metric definitions. Topology and network are operator labels; keep both
+hosts' independent timestamped logs as evidence of a remote run.
 
 For a separate loss check, keep the coordinator running. In A's requester
 terminal run the following. After the creation message, run `snapshot` on A
