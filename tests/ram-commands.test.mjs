@@ -63,14 +63,16 @@ test('RAM upload chunks must fit the declared upload and destination object', ()
   assert.throws(() => validateCommand({ ...put, totalBytes: 67_108_864 }, Buffer.alloc(262_145)), tooLarge);
 });
 
+const telemetry = {
+  capacityBytes: 10, reservedBytes: 7, usedBytes: 5, stagedBytes: 2, contributableBytes: 3, pressure: false,
+  totalBytes: 100, availableBytes: 60, hostUsedBytes: 40, swapUsedBytes: 0, pressurePct: 40,
+  platform: 'linux', arch: 'x64', sampledAt: 1_700_000_000_000,
+};
+
 test('RAM telemetry requires a complete, consistent sample and allows nullable swap and extensions', () => {
-  const t = {
-    capacityBytes: 10, reservedBytes: 7, usedBytes: 5, stagedBytes: 2, contributableBytes: 3, pressure: false,
-    totalBytes: 100, availableBytes: 60, hostUsedBytes: 40, swapUsedBytes: 0, pressurePct: 40,
-    platform: 'linux', arch: 'x64', sampledAt: 1_700_000_000_000,
-  };
+  const t = telemetry;
   assert.equal(validateTelemetry(t), t);
-  const host = { ...t, pressure: true, contributableBytes: 0, pressurePct: 100, availableBytes: 0, hostUsedBytes: 100, swapUsedBytes: null, extra: 1 };
+  const host = { ...t, platform: 'windows', pressure: true, contributableBytes: 0, pressurePct: 95, swapUsedBytes: null, extra: 1 };
   assert.equal(validateTelemetry(host), host);
   for (const key of Object.keys(t)) {
     const partial = { ...t };
@@ -78,10 +80,34 @@ test('RAM telemetry requires a complete, consistent sample and allows nullable s
     assert.throws(() => validateTelemetry(partial), invalid, `missing ${key}`);
   }
   for (const changes of [
-    { capacityBytes: 6 }, { stagedBytes: 3 }, { contributableBytes: 4 }, { pressure: true }, { pressure: 0 },
+    { stagedBytes: 3 }, { contributableBytes: 4 }, { pressure: true }, { pressure: 0 },
     { usedBytes: -1 }, { pressurePct: 101 }, { swapUsedBytes: -1 }, { platform: '' }, { arch: 64 },
     { totalBytes: null }, { availableBytes: -1 }, { hostUsedBytes: 1.5 },
     { sampledAt: 'now' }, { sampledAt: -1 }, { sampledAt: 0.5 }, { sampledAt: Number.MAX_SAFE_INTEGER + 1 },
-    { capacityBytes: Number.MAX_SAFE_INTEGER, reservedBytes: Number.MAX_SAFE_INTEGER, usedBytes: Number.MAX_SAFE_INTEGER, contributableBytes: 0 },
   ]) assert.throws(() => validateTelemetry({ ...t, ...changes }), invalid);
+});
+
+test('RAM probe loss preserves live reservations for cleanup but blocks new contributions', () => {
+  const lost = {
+    ...telemetry, capacityBytes: 0, totalBytes: 0, availableBytes: 0, hostUsedBytes: 0, swapUsedBytes: null,
+    pressure: true, pressurePct: 100, contributableBytes: 0,
+  };
+  const released = { ...lost, reservedBytes: 0, usedBytes: 0, stagedBytes: 0 };
+  assert.equal(validateTelemetry(lost), lost);
+  assert.equal(validateTelemetry(released), released);
+  for (const changes of [
+    { pressure: false }, { contributableBytes: 1 }, { stagedBytes: 3 },
+    { reservedBytes: Number.MAX_SAFE_INTEGER, usedBytes: Number.MAX_SAFE_INTEGER },
+  ]) assert.throws(() => validateTelemetry({ ...lost, ...changes }), invalid);
+});
+
+test('RAM telemetry rejects impossible physical counters and overcommitted normal reports', () => {
+  const reduced = { ...telemetry, capacityBytes: 6, pressure: true, contributableBytes: 0 };
+  assert.equal(validateTelemetry(reduced), reduced);
+  assert.throws(() => validateTelemetry({ ...reduced, pressure: false }), invalid);
+  for (const changes of [
+    { availableBytes: 101, hostUsedBytes: 0 }, { hostUsedBytes: 101, availableBytes: 0 },
+    { hostUsedBytes: 39 }, { hostUsedBytes: 41 }, { capacityBytes: 101 },
+    { availableBytes: 2, hostUsedBytes: 98, pressurePct: 98 },
+  ]) assert.throws(() => validateTelemetry({ ...telemetry, ...changes }), invalid);
 });
