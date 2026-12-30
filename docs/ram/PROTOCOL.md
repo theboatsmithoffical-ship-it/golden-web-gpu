@@ -40,14 +40,16 @@ Flat header `{op,requestId,jobId,...}`. `L={allocationId,bootId,leaseVersion}`, 
 | reserve | `bytes,ttlMs,workerId?` | `L+{workerId,bytes,expiresAt}` |
 | renew | `L,ttlMs` | Updated reservation, incremented leaseVersion |
 | release | `L` | `{released:true}` |
-| create, put, patch | `O,generation,uploadId,totalBytes,offset,chunkOffset` + raw chunk | Publication below |
-| metadata | `O` | `{objectId,generation,sizeBytes}` |
-| get | `O,generation,offset,length` | Metadata plus `offset,length` and raw bytes |
+| create, put, patch | `O,generation,uploadId,totalBytes,offset,chunkOffset,chunkSha256,uploadSha256` + raw chunk | Publication below |
+| metadata | `O` | `{objectId,generation,sizeBytes,objectSha256}` |
+| get | `O,generation,offset,length` | Metadata plus `offset,length,chunkSha256` and raw bytes |
 | delete | `O,generation` | `{deleted:true}` |
 
 `ttlMs` 1000–300000; reservation 1 byte through advertised capacity; objects 1–67108864 bytes subject to quota. Wire get length and write chunks 1–262144. Check ranges without truncation.
 
-Create requires unused ID and generation 0. Put replaces an existing object. Patch replaces an in-bounds range without resizing. `offset=0` except patch. `totalBytes` is entire write length. Stage contiguous chunks starting at `chunkOffset=0`, immutable upload parameters, one upload per object. Intermediate `{published:false,uploadId,nextOffset}`. Exact completion atomically publishes and increments generation, returning `{published:true,objectId,generation,sizeBytes}`. Readers see committed data only. Charge staging against quota; discard incomplete uploads after 30 seconds idle, release or expiry. No deleted ID reuse within allocation.
+Create requires unused ID and generation 0. Put replaces an existing object. Patch replaces an in-bounds range without resizing. `offset=0` except patch. `totalBytes` is entire write length. Stage contiguous chunks starting at `chunkOffset=0`, immutable upload parameters, one upload per object. Intermediate `{published:false,uploadId,nextOffset}`. Exact completion with matching digests atomically publishes and increments generation, returning `{published:true,objectId,generation,sizeBytes,objectSha256}`. Readers see committed data only. Charge staging against quota; discard incomplete uploads after 30 seconds idle, release or expiry. No deleted ID reuse within allocation.
+
+Each integrity field is SHA-256 of raw bytes, encoded as 64 lowercase hex characters. `chunkSha256` covers only the current write chunk or returned get slice. `uploadSha256` covers the entire incoming write (only replacement bytes for patch) and stays constant across chunks. `objectSha256` covers the entire committed object, including unchanged bytes after a patch. It must match `uploadSha256` for create and put.
 
 ## Engine and relay
 
@@ -70,6 +72,8 @@ One outstanding command per worker, 15-second deadline. Fence principal/job, boo
 
 ## Client and QA
 
-`client.mjs`: `createRamClient({coordinator,ca,keyId,privateKey,jobId})`. Async `call(header,bytes?)` → `{result,bytes}`, generating missing requestId. Async `reserve(args),renew(args),release(args),metadata(args),delete(args),create(args,bytes),put(args,bytes),patch(args,bytes),get(args)` accept flattened allocation fields and strip extras. Auto-chunk writes with one uploadId and distinct requestIds. `get` takes `O,generation,offset,length`, checks bounds before assembly (maximum 67108864 bytes), pins generation and verifies returned ranges, returning Buffer. Other helpers return final result. Verify SHA-256 of client readback against expected bytes.
+`client.mjs`: `createRamClient({coordinator,ca,keyId,privateKey,jobId})`. Async `call(header,bytes?)` → `{result,bytes}`, generating missing requestId. For writes it fills missing `chunkSha256` and, for single-chunk writes, `uploadSha256`. Raw multi-chunk callers supply `uploadSha256` on every chunk. Explicit digests and request IDs are preserved.
+
+Async `reserve(args),renew(args),release(args),metadata(args),delete(args),create(args,bytes),put(args,bytes),patch(args,bytes),get(args)` accept flattened allocation fields and strip extras. Write helpers hash the upload once and auto-chunk with one uploadId and distinct requestIds. `get` takes `O,generation,offset,length`, checks bounds before assembly (maximum 67108864 bytes), pins generation, size and object digest, verifies each range and chunk digest, and checks whole reads against `objectSha256` before returning a Buffer. Other helpers return the final result. Inconsistent replies fail with `UNAVAILABLE` (503).
 
 `tests/fixtures/ram-tls.mjs`: synchronous `createRamTls(dir)` → `{certPath,keyPath,caPath}`, temporary localhost/IP SAN certificate. Use `ca=readFileSync(caPath)` with verified TLS.
