@@ -16,8 +16,11 @@ Create, read, patch across a 256 KiB boundary, verify both reads, inspect and de
   await withRamClient(async client => {
     const expected = payload(bytes);
     const initialSha256 = sha256(expected);
+    const offset = chunk - 16;
+    const patch = Buffer.from(expected.subarray(offset, offset + 32));
+    for (let i = 0; i < patch.length; i++) patch[i] ^= 0xff;
     let patchedSha256;
-    const result = await withRamObject(client, bytes, async (object, time) => {
+    const result = await withRamObject(client, bytes + patch.length, async (object, time) => {
       async function verify(name, generation, hash) {
         const data = await time(name, () => client.get({ ...object, generation, offset: 0, length: bytes }));
         check(expected.equals(data) && sha256(data) === hash, `${name}: RAM content mismatch`);
@@ -26,9 +29,6 @@ Create, read, patch across a 256 KiB boundary, verify both reads, inspect and de
       const created = await time('create', () => client.create({ ...object, generation: 0 }, expected));
       await verify('get', created.generation, initialSha256);
 
-      const offset = chunk - 16;
-      const patch = Buffer.from(expected.subarray(offset, offset + 32));
-      for (let i = 0; i < patch.length; i++) patch[i] ^= 0xff;
       const updated = await time('patch', () => client.patch({ ...object, generation: created.generation, offset }, patch));
       patch.copy(expected, offset);
       patchedSha256 = sha256(expected);
