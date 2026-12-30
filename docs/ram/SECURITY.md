@@ -1,4 +1,4 @@
-# Golden Web RAM security (M0–4)
+# Golden Web RAM security
 
 **Use RAM only for replaceable, non-sensitive objects on trusted infrastructure.**
 Both the coordinator and the provider must opt in. Keep RAM disabled if you cannot
@@ -50,7 +50,12 @@ paths, host pointers or instructions to access another process's memory.
   verification with TLS 1.2 or newer, and rejects redirects and insecure mode.
   `authorization.mjs` requires an encrypted socket and an exact POST path. It
   checks the configured job grant on every requester call and the enrolled worker
-  key for `hello`, `poll`, `result` and `bye`. There is no bearer-token fallback.
+  key for `hello`, `poll`, `result`, `bye` and `checkpoint`. There is no
+  bearer-token fallback.
+- [M6 checkpoints](CHECKPOINTS.md) require a signed `bindCheckpoint` from the
+  RAM principal who owns the compute job. A compute worker distinct from the
+  provider must opt in with `--ram-checkpoints` and sign saves and loads over
+  verified HTTPS for its current leased attempt. Keep requester keys off workers.
 - Ed25519 signs the method, exact path, `x-gw-ts`, `x-gw-nonce` and SHA-256 hex
   digest of the **entire raw frame**, including lengths, header and payload.
   `x-gw-sig` carries the base64 signature. Keep clocks synchronized: the accepted
