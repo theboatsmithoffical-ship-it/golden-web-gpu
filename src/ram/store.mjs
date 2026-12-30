@@ -65,7 +65,13 @@ function mutation(op) {
   return op !== 'get' && op !== 'metadata';
 }
 
-export function createRamStore(db) {
+export function createRamStore(db, { maxRequesterBytes = Number.MAX_SAFE_INTEGER } = {}) {
+  // Keep the original safe-integer ceiling unless the operator lowers it.
+  const byteLimit = typeof maxRequesterBytes === 'string' && /^[1-9]\d*$/.test(maxRequesterBytes)
+    ? Number(maxRequesterBytes) : maxRequesterBytes;
+  if (!Number.isSafeInteger(byteLimit) || byteLimit <= 0) {
+    throw new Error('GW_RAM_MAX_REQUESTER_BYTES must be a positive safe integer in decimal bytes');
+  }
   db.exec(schema);
   const provider = db.prepare('SELECT * FROM ram_providers WHERE worker_id=?');
   const lease = db.prepare('SELECT * FROM ram_allocations WHERE allocation_id=?');
@@ -168,7 +174,14 @@ export function createRamStore(db) {
       WHERE principal=? AND outcome IS NULL AND pending_bytes>0`).all(principal, now, principal);
     check(charges.length < MAX_PER_PRINCIPAL && charges.filter(row => row.job_id === c.jobId).length < MAX_PER_JOB,
       'CAPACITY');
-    check(Number.isSafeInteger(charges.reduce((n, row) => n + row.bytes, c.bytes)), 'CAPACITY');
+    // begin() already resolved retries. Check the remaining bytes before
+    // inserting a new pending charge in this same write transaction.
+    let remaining = byteLimit;
+    for (const { bytes } of charges) {
+      check(bytes <= remaining, 'CAPACITY');
+      remaining -= bytes;
+    }
+    check(c.bytes <= remaining, 'CAPACITY');
   }
 
   function owned(c) {
