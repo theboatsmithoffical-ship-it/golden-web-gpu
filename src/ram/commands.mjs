@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const MAX_CHUNK = 262_144;
 const MAX_OBJECT = 67_108_864;
 const EMPTY = new Uint8Array(0);
@@ -30,6 +32,7 @@ const lease = { ...request, allocationId: validId, bootId: validId, leaseVersion
 const object = { ...lease, objectId: validId };
 const versioned = { ...object, generation: positive };
 const upload = { ...versioned, uploadId: validId, totalBytes: positive, offset: zero, chunkOffset: uint };
+const uploadHashes = ['chunkSha256', 'uploadSha256'];
 
 const commands = {
   reserve: { ...request, bytes: positive, ttlMs, workerId: validId },
@@ -50,7 +53,9 @@ export function validateCommand(header, bytes = EMPTY) {
   }
   const { op } = header;
   const fields = commands[op];
+  const isUpload = op === 'create' || op === 'put' || op === 'patch';
   for (const key of Reflect.ownKeys(header)) {
+    if (isUpload && uploadHashes.includes(key)) continue; // Check hashes after size and range errors.
     if (key !== 'op' && !Object.hasOwn(fields, key)) invalid('Unknown command field');
   }
   for (const [key, check] of Object.entries(fields)) {
@@ -64,10 +69,19 @@ export function validateCommand(header, bytes = EMPTY) {
   if (!(bytes instanceof Uint8Array)) invalid('Expected a byte payload');
   if (bytes.byteLength > MAX_CHUNK) tooLarge('Payload exceeds chunk limit');
   // Compare with the remaining space so even safe-integer offsets cannot overflow.
-  if (op === 'create' || op === 'put' || op === 'patch') {
+  if (isUpload) {
     if (!bytes.byteLength) invalid('Missing upload payload');
     if (header.totalBytes > MAX_OBJECT - header.offset) tooLarge('Upload exceeds object limit');
     if (header.chunkOffset > header.totalBytes - bytes.byteLength) invalid('Chunk exceeds upload size');
+    for (const key of uploadHashes) {
+      if (!Object.hasOwn(header, key) || typeof header[key] !== 'string' || !/^[0-9a-f]{64}$/.test(header[key])) {
+        invalid(`Invalid ${key}`);
+      }
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== header.chunkSha256) invalid('Chunk SHA-256 mismatch');
+    if (bytes.byteLength === header.totalBytes && header.uploadSha256 !== header.chunkSha256) {
+      invalid('Upload SHA-256 mismatch');
+    }
   } else {
     if (bytes.byteLength) invalid('Unexpected payload');
     if (op === 'get' && (header.length > MAX_CHUNK || header.length > MAX_OBJECT - header.offset)) {
