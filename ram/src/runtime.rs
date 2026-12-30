@@ -140,7 +140,16 @@ impl Engine {
             used += store.used();
             staged += store.staged();
         }
-        self.policy.report(self.leases.reserved(), used, staged)
+        self.limit_offer(self.policy.report(self.leases.reserved(), used, staged))
+    }
+
+    fn limit_offer(&self, mut report: Telemetry) -> Telemetry {
+        // A full lease table stops new reservations. Only real host pressure
+        // should stop writes against bytes already reserved by a live lease.
+        if !self.leases.can_reserve() {
+            report.contributable_bytes = 0;
+        }
+        report
     }
 
     fn admission(&mut self) -> Checked<u64> {
