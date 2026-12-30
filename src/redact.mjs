@@ -6,24 +6,22 @@ const REDACTED = '[REDACTED]';
 const RULES = [
   // Private key blocks.
   { re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, to: '[REDACTED PRIVATE KEY]' },
-  // Authorization headers and bearer tokens.
+  // Authorization headers.
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, to: `$1 ${REDACTED}` },
-  // Common provider tokens.
-  { re: /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, to: '[REDACTED]' },
-  { re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, to: '[REDACTED]' },
-  { re: /\bAKIA[0-9A-Z]{16}\b/g, to: '[REDACTED]' },
-  { re: /\bsk-[A-Za-z0-9_-]{16,}\b/g, to: '[REDACTED]' },
-  { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, to: '[REDACTED]' },
-  { re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g, to: '[REDACTED]' },
-  // key=value / key: value pairs for secret-like names.
+  // Common provider tokens: GitHub, AWS, OpenAI/Anthropic, Google, Slack.
   {
-    re: /(\b(?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|api[_-]?key|apikey|authorization|credential|private[_-]?key)\b\s*[:=]\s*)(["']?)([^\s"',;]{4,})\2/gi,
-    to: `$1$2${REDACTED}$2`,
+    re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,})\b/g,
+    to: REDACTED,
   },
+  // Secret query parameters.
+  { re: /([?&](?:[a-z_]*token|api[_-]?key|key|secret|password)=)[^&\s]+/gi, to: `$1${REDACTED}` },
   // Credentials in URLs (scheme://user:pass@host).
   { re: /(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, to: `$1${REDACTED}@` },
-  // Secret query parameters.
-  { re: /([?&](?:token|access_token|api_key|key|secret|password)=)[^&\s]+/gi, to: `$1${REDACTED}` },
+  // Secret-like key=value or key: value pairs.
+  {
+    re: /(\b(?:[a-z0-9_-]*(?:password|passwd|secret|credential|authorization|token|api[_-]?key|private[_-]?key))\b\s*[:=]\s*)(["']?)([^\s"',;]{4,})\2/gi,
+    to: `$1$2${REDACTED}$2`,
+  },
 ];
 
 export function redactString(value) {
@@ -56,5 +54,3 @@ export function redactError(err) {
     code: err.code,
   };
 }
-
-export { REDACTED };

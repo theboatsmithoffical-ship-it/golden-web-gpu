@@ -19,7 +19,7 @@ import { chat, status as modelStatus, MODES } from './models.mjs';
 import { buildAnalytics } from './analytics.mjs';
 import { AGENTS, startRun, decideStep, getRun, listRuns } from './agents.mjs';
 import { createMcpStdioToolAdapter, createCompositeToolAdapter } from './adapters/tools.mjs';
-import { redactError, redactString } from './redact.mjs';
+import { redact, redactError, redactString } from './redact.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(HERE, '..', 'web');
@@ -307,7 +307,11 @@ export function createServer({ db, cfg, env = process.env }) {
           .run(conversationId, 'assistant', out.text, out.provider, out.model, now);
         return send(res, 200, { conversationId, ...out });
       } catch (e) {
-        return send(res, e.code === 'NO_PROVIDER' ? 503 : 502, { error: e.message, code: e.code || 'AI_ERROR', attempts: e.attempts || [] });
+        return send(res, e.code === 'NO_PROVIDER' ? 503 : 502, {
+          error: redactString(String(e.message || 'AI error')),
+          code: e.code || 'AI_ERROR',
+          attempts: redact(e.attempts || []),
+        });
       }
     }
     if (m === 'GET' && p === '/api/ai/conversations') {
@@ -355,7 +359,7 @@ export function createServer({ db, cfg, env = process.env }) {
         const tools = await mcp.toolIntegration.listTools();
         return send(res, 200, { tools, ...mcpView() });
       } catch (e) {
-        return send(res, 502, { error: e.message, code: e.code || 'MCP_ERROR', ...mcpView() });
+        return send(res, 502, { error: redactString(String(e.message || 'MCP error')), code: e.code || 'MCP_ERROR', ...mcpView() });
       }
     }
     // Kill switch: stops every MCP child process now and blocks further calls until restart.
