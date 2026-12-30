@@ -10,6 +10,7 @@ import { detectGpus, primaryGpu } from './gpu.mjs';
 import { createHostControls, runSandboxed } from './sandbox.mjs';
 import { redactString } from './redact.mjs';
 import { checkRamCredentials, readRamOptions } from './ram/provider.mjs';
+import { checkpointWorkerFetch, openCheckpointWorker } from './ram/checkpoint-worker.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'job-runner.mjs');
@@ -58,17 +59,20 @@ export function executeAssignment(assignment, { memoryMb = 512, timeoutMs = 6000
   });
 }
 
-export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {}, ram = null, onRamReady = null }) {
-  if (ram) {
-    checkRamCredentials({ coordinator, workerId, privateKey }, ram.coordinator);
-    fetchImpl = ram.fetchImpl;
+export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {}, ram = null, onRamReady = null, ramCheckpoints = false, ca = null }) {
+  if (typeof ramCheckpoints !== 'boolean') throw new Error('Invalid RAM checkpoint opt-in');
+  const signedOnly = !!ram || ramCheckpoints;
+  if (signedOnly) {
+    checkRamCredentials({ coordinator, workerId, privateKey }, ram ? ram.coordinator : coordinator);
+    ca = ram?.ca ?? ca;
+    fetchImpl = ramCheckpoints ? checkpointWorkerFetch(coordinator, ca) : ram.fetchImpl;
   }
   const base = coordinator.replace(/\/$/, '');
   let stopping = false;
   let relay = null;
   let withdrawal = null;
   let scheduleTimer;
-  let token = ram ? null : initialToken;
+  let token = signedOnly ? null : initialToken;
   let tokenExpiresAt = initialTokenExpiresAt;
   let rotating = false;
   const ROTATE_LEAD_MS = 24 * 60 * 60 * 1000;
@@ -78,7 +82,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
   async function api(method, urlPath, body) {
     const rawBody = body === undefined ? '' : JSON.stringify(body);
     const headers = { 'content-type': 'application/json', 'x-gw-worker': workerId };
-    if (!ram) headers.authorization = `Bearer ${token}`;
+    if (!signedOnly) headers.authorization = `Bearer ${token}`;
     if (privateKey) {
       const ts = String(Date.now());
       const nonce = randomUUID();
@@ -177,7 +181,12 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
   async function runLoop() {
     state.running = true;
     let lastBeat = 0;
+    let checkpoints;
     try {
+      if (ramCheckpoints && !ram?.only) {
+        checkpoints = await openCheckpointWorker({ coordinator, ca, workerId, privateKey, runnerPath: RUNNER, memoryMb, timeoutMs, log });
+        if (stopping) return state;
+      }
       if (ram) {
         await startProvider();
         if (ram.only || stopping) return state;
@@ -198,7 +207,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         if (stopping) break;
         let assignment = null;
         try {
-          assignment = (await api('POST', `/api/workers/${workerId}/claim`, {}))?.assignment || null;
+          const claim = checkpoints ? { ramCheckpoints: true } : {};
+          assignment = (await api('POST', `/api/workers/${workerId}/claim`, claim))?.assignment || null;
         } catch (err) {
           state.lastError = String(err.message || err);
           await sleep(Math.max(1000, pollMs));
@@ -207,22 +217,37 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         if (!assignment) { await sleep(pollMs); continue; }
         state.lastError = null;
         const taskId = assignment.task.id;
+        const checkpoint = checkpoints && assignment.task.ramCheckpoint === true;
+        const attempt = assignment.task.attempt;
+        if (checkpoint && (typeof taskId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(taskId) ||
+            !Number.isSafeInteger(attempt) || attempt < 1)) {
+          // Never turn a malformed checkpoint lease into an unfenced report.
+          state.tasksFailed++;
+          state.lastError = 'Invalid RAM checkpoint assignment';
+          log(state.lastError);
+          continue;
+        }
         try {
-          const out = await executeAssignment(assignment, { memoryMb, timeoutMs, env });
-          const res = await api('POST', `/api/workers/${workerId}/tasks/${taskId}/result`, out);
+          const ordinary = () => executeAssignment(assignment, { memoryMb, timeoutMs, env });
+          const out = checkpoint ? await checkpoints.execute(assignment, ordinary) : await ordinary();
+          const payload = checkpoint ? { result: out.result, hash: out.hash, attempt } : out;
+          const res = await api('POST', `/api/workers/${workerId}/tasks/${taskId}/result`, payload);
           if (res?.accepted) { state.tasksDone++; state.earningsMicro += 0; }
           else state.tasksFailed++;
           log(`task ${taskId}: ${res?.accepted ? 'accepted' : 'rejected: ' + res?.reason}`);
         } catch (err) {
           state.tasksFailed++;
           state.lastError = String(err.message || err);
-          try { await api('POST', `/api/workers/${workerId}/tasks/${taskId}/fail`, { reason: state.lastError }); } catch { /* lease will expire */ }
+          const failure = { reason: state.lastError };
+          if (checkpoint) failure.attempt = attempt;
+          try { await api('POST', `/api/workers/${workerId}/tasks/${taskId}/fail`, failure); } catch { /* lease will expire */ }
           log(`task ${taskId} failed: ${state.lastError}`);
         }
       }
     } catch (err) {
       if (!ram || !stopping) throw err;
     } finally {
+      checkpoints?.close();
       if (ram) await withdrawRam();
       state.running = false;
     }
@@ -286,12 +311,23 @@ async function cli() {
     return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
   };
   const flag = (name) => args.includes(`--${name}`);
-  const ram = readRamOptions(args);
+  const ramCheckpoints = flag('ram-checkpoints');
+  if (args.some(arg => arg.startsWith('--ram-checkpoints='))) throw new Error('Use --ram-checkpoints without a value');
+  if (ramCheckpoints) {
+    for (const name of ['--coordinator', '--ca', '--creds']) {
+      const i = args.indexOf(name);
+      if (i >= 0 && (i !== args.lastIndexOf(name) || !args[i + 1]?.trim() || args[i + 1].startsWith('--'))) {
+        throw new Error(`${name} requires exactly one value`);
+      }
+    }
+  }
+  const ram = readRamOptions(args.filter(arg => arg !== '--ram-checkpoints'));
+  const signedOnly = !!ram || ramCheckpoints;
   const ownerIpc = ram && typeof process.send === 'function';
   // TLS trust for self-signed / custom-CA coordinators (local demos).
   const caArg = (() => { const i = args.indexOf('--ca'); return i >= 0 && args[i + 1] ? args[i + 1] : (process.env.GW_TLS_CA || ''); })();
   const insecure = flag('insecure') || process.env.GW_TLS_INSECURE === '1' || process.env.GW_TLS_INSECURE === 'true';
-  if (!ram && caArg) {
+  if (!signedOnly && caArg) {
     try {
       const raw = fs.readFileSync(path.resolve(caArg), 'utf8');
       const matches = raw.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
@@ -299,14 +335,16 @@ async function cli() {
       tls.setDefaultCACertificates([...tls.rootCertificates, ...certs]);
     } catch (e) { console.error('Failed to load CA file:', redactString(e.message)); process.exit(1); }
   }
-  if (!ram && insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  if (!signedOnly && insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   const coordinator = ram?.coordinator ?? opt('coordinator', process.env.GW_COORDINATOR || 'http://127.0.0.1:3000');
+  const ca = ram?.ca ?? (ramCheckpoints && caArg ? fs.readFileSync(path.resolve(caArg)) : null);
+  const enrollmentFetch = ram?.fetchImpl ?? (ramCheckpoints ? checkpointWorkerFetch(coordinator, ca) : undefined);
   const credsPath = opt('creds', path.resolve(process.cwd(), 'data', 'worker-creds.json'));
   let creds = null;
-  if ((ram || !flag('register')) && fs.existsSync(credsPath)) {
+  if ((signedOnly || !flag('register')) && fs.existsSync(credsPath)) {
     try { creds = JSON.parse(fs.readFileSync(credsPath, 'utf8')); }
-    catch { if (ram) throw new Error('Cannot read RAM worker credentials'); }
-    if (ram) checkRamCredentials(creds, coordinator);
+    catch { if (signedOnly) throw new Error('Cannot read RAM worker credentials'); }
+    if (signedOnly) checkRamCredentials(creds, coordinator);
     if (flag('register')) creds = null;
   }
   if (ram && flag('status')) {
@@ -328,9 +366,9 @@ async function cli() {
       maxCpuPct: Number(opt('cpu-pct', 50)),
       maxConcurrent: Number(opt('max-concurrent', 1)),
     };
-    const registered = await registerWorkerAt(coordinator, info, ram?.fetchImpl);
+    const registered = await registerWorkerAt(coordinator, info, enrollmentFetch);
     creds = { workerId: registered.id, token: registered.token, tokenExpiresAt: registered.tokenExpiresAt ?? null, privateKey: registered.privateKey, coordinator };
-    if (ram) checkRamCredentials(creds, coordinator);
+    if (signedOnly) checkRamCredentials(creds, coordinator);
     fs.mkdirSync(path.dirname(credsPath), { recursive: true });
     fs.writeFileSync(credsPath, JSON.stringify(creds, null, 2), { mode: 0o600 });
     console.log(`Registered worker ${registered.id} (${info.name}); credentials saved to ${credsPath}`);
@@ -338,6 +376,7 @@ async function cli() {
   const worker = createWorker({
     coordinator,
     ram,
+    ramCheckpoints, ca,
     onRamReady: id => console.log(`RAM provider ${id} ready`),
     workerId: creds.workerId,
     token: creds.token,
@@ -351,7 +390,7 @@ async function cli() {
     maxTasks: flag('forever') ? Infinity : Number(opt('max-tasks', 0)) || Infinity,
     memoryMb: Number(opt('memory-mb', 512)),
     timeoutMs: Number(opt('timeout-ms', 60000)),
-    log: (m) => console.log(`[worker ${creds.workerId.slice(0, 10)}] ${redactString(String(m))}`),
+    log: (m) => console.log(`${m.startsWith('RAM checkpoint ') ? '' : `[worker ${creds.workerId.slice(0, 10)}] `}${redactString(m)}`),
   });
   worker.setLimits({
     maxCpuPct: Number(opt('cpu-pct', 50)),
