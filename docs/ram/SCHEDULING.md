@@ -44,16 +44,24 @@ tracks actual per-device occupancy. A GPU cannot bypass a failed local check.
   by physical availability. A stale or retired boot cannot fall back to static
   inventory. The signed report path orders reports by increasing `reportSeq`
   within a boot. Freshness ends 25 seconds after the earlier of sampling and
-  coordinator receipt. Mixed admission depends on the engine emitting and the
-  store retaining the headroom field; an older report without it blocks claims.
+  coordinator receipt. Missing or stale headroom or worker limits block new
+  compute claims and new object reservations alongside leased compute tasks.
 
-Each mixed task costs the larger of its local requirement and **512 MiB** by
-default, including an ordinary job without a memory request. If present in the
-trusted snapshot, `runnerBytes` replaces that default with a minimum of 64 MiB,
-and `maxRamBytes` caps combined commitments. The headroom field alone does not
-carry these two values. Do not assume custom worker CLI limits are propagated.
-These are scheduling estimates: a Node heap limit is not an RSS limit, and a
-lease transition does not prove that a child process has exited.
+The worker signs two limits alongside the engine's headroom measurement:
+
+- `--memory-mb` (default **512 MiB**) sets the per-runner `runnerBytes` budget.
+  Each mixed task reserves the largest of its local requirement, `runnerBytes`
+  and the sandbox minimum of 64 MiB. A RAM-only worker reports `runnerBytes = 0`,
+  which blocks compute even if its registry status still says online.
+- `--max-ram-mb` (default **2,048 MiB**) sets `maxRamBytes`, the owner's ceiling
+  for all runner and object commitments combined. The runner budget cannot exceed
+  it. `--ram-mb` separately caps the portion offered for object storage.
+
+These defaults apply at worker startup. The coordinator does not substitute
+them for missing signed fields. The scheduler accounts for logical working sets.
+Docker enforces a hard per-container memory limit; the local Node fallback caps
+only V8 old space, not process RSS. A lease transition does not prove that a
+child process has exited.
 
 ## Reconciling the two admission orders
 
@@ -67,9 +75,10 @@ before sharing caps. Invalid inputs or pressure close admission. See the
 [memory model](MEMORY_MODEL.md) for the platform measurements.
 
 `usedBytes` and `stagedBytes` are disjoint, already backed parts of a reservation.
-They already reduce observed availability. `contributableBytes` is the narrower
-offer for **new objects**; a full sharing quota can reduce it to zero while
-local compute still fits.
+They already reduce observed availability. `hostHeadroomBytes` covers additional
+local work and RAM promises together. `contributableBytes` is the narrower offer
+for **new object reservations**; a full sharing quota can reduce it to zero while
+local compute still fits. Never add the two counters.
 
 **Object first.** In the SQLite write transaction that leases a task, let `L`
 be active, unexpired allocation bytes on this worker and boot, `P` the worker's
@@ -79,7 +88,7 @@ including runner floors. All terms below are bytes:
 ```text
 R = max(reservedBytes, L + P)
 unbacked = R - usedBytes - stagedBytes
-limit = min(registered RAM, maxRamBytes if present else totalBytes)
+limit = min(registered RAM, maxRamBytes)
 room = min(hostHeadroomBytes - (R - reservedBytes),
            availableBytes - unbacked,
            limit - R)
