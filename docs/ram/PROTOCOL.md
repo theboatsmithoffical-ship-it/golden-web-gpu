@@ -1,0 +1,68 @@
+# Golden Web RAM v1 — M0–4 interface contract (to be verified)
+
+Requester → HTTPS coordinator → worker-initiated HTTPS relay → private Rust process. SQLite stores control metadata only. Object bytes are volatile. Keep legacy scheduling, pricing and 85/15 settlement unchanged.
+
+## Configuration
+
+- Coordinator: `GW_RAM_ENABLED=1` enables routes (otherwise 404). `GW_RAM_REQUESTERS` is a JSON file path. Use existing `GW_TLS_CERT`/`GW_TLS_KEY` or `GW_TLS_SELF_SIGNED`. Fail startup on invalid enabled configuration.
+- Worker: `--ram` / `GW_RAM_ENABLED=1`, `--ram-mb` / `GW_RAM_MB` (positive integer MiB), `--ram-bin` / `GW_RAM_BIN` (executable path), `--ram-min-free-mb` / `GW_RAM_MIN_FREE_MB` (default 512). CLI overrides environment.
+- Require verified HTTPS **from enrollment**, including registration, reconnect and relay. Use `--coordinator`, `--ca` / `GW_TLS_CA`; reject HTTP, redirects, insecure flags/environment and credentials from another origin.
+- Requester file: `{"alice-key":{"principal":"alice","publicKey":"<Ed25519 SPKI PEM>","jobIds":["job_123"]}}`. Exact operator-authorized RAM namespaces, independent of legacy jobs and `x-gw-user`. Never accept caller-supplied principal.
+
+## JS interfaces (`src/ram/`, named exports)
+
+- `wire.mjs`: `MAX_HEADER=8192`, `MAX_CHUNK=262144`, `MAX_FRAME=270344`, `encodeFrame(header,bytes=Buffer.alloc(0))` → Buffer, `decodeFrame(buffer)` → `{header,bytes}`, `await readFrame(stream)` → exact raw HTTP body Buffer for verification before decoding.
+- `coordinator.mjs`: `createRamCoordinator({db,cfg,env})` → `{handle(req,res),sweep(now),close()}`. Async handle returns boolean handled, before legacy JSON parsing. Own `ram_*` schema.
+- `engine.mjs`: `await startRamEngine({bin,bootId,capacityBytes,minFreeBytes,maxPercent?,maxAllocations?,maxPressurePct?,maxLifetimeMs?})` → `{request(header,bytes),close()}`. Async request returns `{header,bytes}`.
+- `relay.mjs`: `createRamRelay({coordinator,workerId,privateKey,ca,bin,capacityBytes,minFreeBytes})` → `{start(),stop(),status()}`. Start resolves after hello; independent loop until stopped.
+
+## Framing and authentication
+
+IPC and HTTPS: `u32be headerLength | u32be payloadLength | UTF-8 JSON object | raw bytes`. Header 2–8192 bytes, payload 0–262144. One frame per HTTP body (`application/octet-stream`), including errors. Sequential IPC frames on stdin/stdout; diagnostics only on stderr. Validate lengths before allocation; reject malformed UTF-8/JSON, truncation and trailing bytes. JS Buffer, Rust `Vec<u8>`; never base64 object data.
+
+Unix milliseconds, nonnegative safe integers, IDs matching `^[A-Za-z0-9_-]{1,64}$`, UUIDs for generated IDs. Reject unknown command fields and unexpected payloads.
+
+**POST only** under `/api/ram/v1`, no GET or query. Sign each request using Ed25519 over `network.mjs`'s `workerSignatureMessage('POST',path,ts,nonce,rawFrame)` (SHA-256 hex of the complete exact frame). Headers `x-gw-ts`, `x-gw-nonce`, `x-gw-sig` (base64 signature). Fresh UUID nonce, ±60000 ms skew, persist consumed nonces through expiry.
+
+- `/request/:keyId`: verify mapped key, separate requester nonces, authorize `jobId` every call.
+- `/worker/:workerId/{hello,poll,result}`: mandatory `verifyWorkerRequest(...,60000)` against enrolled key; no token fallback.
+
+HTTP 200 `{ok:true,result}`; errors `{ok:false,code,error}`. 400 `INVALID`, 401 `UNAUTHORIZED`, 403 `FORBIDDEN`, 404 `NOT_FOUND`, 409 `STALE`/`CONFLICT`, 413 `TOO_LARGE`, 503 `UNAVAILABLE`/`PRESSURE`/`CAPACITY`, 504 `TIMEOUT`. JS errors expose `.code,.status`.
+
+## Requester commands
+
+Flat header `{op,requestId,jobId,...}`. `L={allocationId,bootId,leaseVersion}`, `O=L+{objectId}`; `+` means flattened fields.
+
+| op | Additional fields | result |
+|---|---|---|
+| reserve | `bytes,ttlMs,workerId?` | `L+{workerId,bytes,expiresAt}` |
+| renew | `L,ttlMs` | Updated reservation, incremented leaseVersion |
+| release | `L` | `{released:true}` |
+| create, put, patch | `O,generation,uploadId,totalBytes,offset,chunkOffset` + raw chunk | Publication below |
+| metadata | `O` | `{objectId,generation,sizeBytes}` |
+| get | `O,generation,offset,length` | Metadata plus `offset,length` and raw bytes |
+| delete | `O,generation` | `{deleted:true}` |
+
+`ttlMs` 1000–300000; reservation 1 byte through advertised capacity; objects 1–67108864 bytes subject to quota. Wire get length and write chunks 1–262144. Check ranges without truncation.
+
+Create requires unused ID and generation 0. Put replaces an existing object. Patch replaces an in-bounds range without resizing. `offset=0` except patch. `totalBytes` is entire write length. Stage contiguous chunks starting at `chunkOffset=0`, immutable upload parameters, one upload per object. Intermediate `{published:false,uploadId,nextOffset}`. Exact completion atomically publishes and increments generation, returning `{published:true,objectId,generation,sizeBytes}`. Readers see committed data only. Charge staging against quota; discard incomplete uploads after 30 seconds idle, release or expiry. No deleted ID reuse within allocation.
+
+## Engine and relay
+
+`ram/Cargo.toml`, binary `gw-ram-engine[.exe]`, private child without listener. Args `--boot-id UUID --capacity-bytes N --min-free-bytes N`; optional `--max-percent`, `--max-allocations`, `--max-pressure-pct`, `--max-lifetime-ms` each take an integer.
+
+Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise IPC header is the poll command itself: requester fields plus `{commandId,principal,bootId}`; reserve adds `{allocationId,leaseVersion:1,expiresAt}`, renew adds `{newExpiresAt}`.
+
+- hello `{bootId,telemetry}` → `{ok:true,result:{accepted:true}}`. Fresh engine boot retires previous boot and allocations; reject retired boots.
+- poll `{bootId,telemetry}` → `{ok:true,result:{command}}` plus optional raw payload; `command:null` after 10 seconds idle.
+- result request **and IPC reply** `{bootId,commandId,ok,result?,code?,error?,telemetry}` plus optional get bytes. HTTP acknowledgement `{ok:true,result:{accepted:true}}`.
+
+Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases. Pressure boolean true forces zero contribution; reject reserve/write, allow cleanup. No placement on samples older than 25 seconds. Fail closed on engine death, invalid frames or uncertain state.
+
+One outstanding command per worker, 15-second deadline. Fence principal/job, boot, live lease/version and generation at coordinator and engine. Expire locally even disconnected. Deduplicate mutations by `(principal,jobId,requestId)` and exact request digest; identical retries return recorded outcomes, differing reuse conflicts. Redelivery preserves `commandId`; engine deduplicates. Acknowledge mutations only after matching success.
+
+## Client and QA
+
+`client.mjs`: `createRamClient({coordinator,ca,keyId,privateKey,jobId})`. Async `call(header,bytes?)` → `{result,bytes}`, generating missing requestId. Async `reserve(args),renew(args),release(args),metadata(args),delete(args),create(args,bytes),put(args,bytes),patch(args,bytes),get(args)` accept flattened allocation fields and strip extras. Auto-chunk writes with one uploadId and distinct requestIds. `get` takes `O,generation,offset,length`, checks bounds before assembly (maximum 67108864 bytes), pins generation and verifies returned ranges, returning Buffer. Other helpers return final result. Verify SHA-256 of client readback against expected bytes.
+
+`tests/fixtures/ram-tls.mjs`: synchronous `createRamTls(dir)` → `{certPath,keyPath,caPath}`, temporary localhost/IP SAN certificate. Use `ca=readFileSync(caPath)` with verified TLS.
