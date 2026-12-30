@@ -15,6 +15,14 @@ import { checkpointDeadlines, checkpointWorkerFetch, openCheckpointWorker, repor
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'job-runner.mjs');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MIB = 1024 ** 2;
+const validMiB = n => Number.isSafeInteger(n) && n > 0 && n <= Math.floor(Number.MAX_SAFE_INTEGER / MIB);
+
+function runnerMiB(memoryMb, only) {
+  if (!validMiB(memoryMb)) throw new Error('Invalid --memory-mb for RAM worker');
+  // Both sandbox backends enforce a 64 MiB floor. RAM-only never starts one.
+  return only ? 0 : Math.max(64, memoryMb);
+}
 
 export async function detectHardware() {
   const cpuCores = os.cpus()?.length || 1;
@@ -61,6 +69,7 @@ export function executeAssignment(assignment, { memoryMb = 512, timeoutMs = 6000
 
 export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {}, ram = null, onRamReady = null, ramCheckpoints = false, ca = null }) {
   if (typeof ramCheckpoints !== 'boolean') throw new Error('Invalid RAM checkpoint opt-in');
+  if (ram) memoryMb = runnerMiB(memoryMb, ram.only);
   const signedOnly = !!ram || ramCheckpoints;
   if (signedOnly) {
     checkRamCredentials({ coordinator, workerId, privateKey }, ram ? ram.coordinator : coordinator);
@@ -132,8 +141,9 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
 
   function computeAllowed() {
     if (!hostControls.canAcceptWork()) return false;
-    if (!ramCheckpoints || ram) return true;
+    if (!signedOnly) return true;
     const limits = hostControls.getLimits();
+    if (ram && (ram.only || !validMiB(limits.maxRamMb))) return false;
     return limits.maxConcurrent >= 1 && limits.maxCpuPct > 0 && limits.maxBandwidthKbps > 0 &&
       limits.maxRamMb >= Math.max(64, memoryMb);
   }
@@ -152,7 +162,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     clearTimeout(scheduleTimer);
     const { maxRamMb, schedule } = hostControls.getLimits();
     const validTime = value => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
-    if (!Number.isSafeInteger(maxRamMb) || maxRamMb < Math.ceil(ram.capacityBytes / 1024 ** 2) ||
+    if (!validMiB(maxRamMb) || maxRamMb < memoryMb || maxRamMb * MIB < ram.capacityBytes ||
         (schedule && (!validTime(schedule.start) || !validTime(schedule.end))) || !hostControls.canAcceptWork()) {
       return withdrawRam();
     }
@@ -170,12 +180,15 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     enforceRamPolicy();
     // Registration creates an online compute worker. Withdraw that slot
     // before hello in RAM-only mode, including when reusing an identity.
-    await setStatus(ram.only ? 'paused' : 'online');
+    await setStatus(computeAllowed() ? 'online' : 'paused');
     if (withdrawal) return;
     const createRelay = ram.createRelay ?? (await import('./ram/relay.mjs')).createRamRelay;
     enforceRamPolicy();
     if (withdrawal) return;
-    relay = createRelay({ ...ram, coordinator, workerId, privateKey });
+    // Pin the owner ceiling for this boot. Reductions withdraw the boot; an
+    // increase never implicitly expands an existing sharing session.
+    relay = createRelay({ ...ram, coordinator, workerId, privateKey,
+      runnerBytes: memoryMb * MIB, maxRamBytes: hostControls.getLimits().maxRamMb * MIB });
     try { await relay.start(); }
     catch (err) { if (!withdrawal) throw err; }
     enforceRamPolicy();
@@ -357,6 +370,23 @@ async function cli() {
     }
   }
   const ram = readRamOptions(args.filter(arg => arg !== '--ram-checkpoints'));
+  function memoryOption(name, fallback) {
+    if (!ram) return Number(opt(name, fallback));
+    const key = `--${name}`;
+    const i = args.indexOf(key);
+    const raw = i < 0 ? fallback : args[i + 1];
+    if (args.some(arg => arg.startsWith(`${key}=`)) || i !== args.lastIndexOf(key) ||
+        !/^\d+$/.test(raw) || !validMiB(Number(raw))) {
+      throw new Error(`${key} requires one positive integer MiB value within the safe byte range`);
+    }
+    return Number(raw);
+  }
+  const memoryMb = memoryOption('memory-mb', 512);
+  const maxRamMb = memoryOption('max-ram-mb', 2048);
+  const runnerBytes = ram && runnerMiB(memoryMb, ram.only) * MIB;
+  if (ram && maxRamMb * MIB < Math.max(runnerBytes, ram.capacityBytes)) {
+    throw new Error('--max-ram-mb must cover each of the runner and --ram-mb limits');
+  }
   const signedOnly = !!ram || ramCheckpoints;
   const ownerIpc = ram && typeof process.send === 'function';
   // TLS trust for self-signed / custom-CA coordinators (local demos).
@@ -383,7 +413,7 @@ async function cli() {
     if (flag('register')) creds = null;
   }
   if (ram && flag('status')) {
-    console.log(JSON.stringify({ ram: { running: false, capacityBytes: ram.capacityBytes } }, null, 2));
+    console.log(JSON.stringify({ ram: { running: false, capacityBytes: ram.capacityBytes, runnerBytes, maxRamBytes: maxRamMb * MIB } }, null, 2));
     return;
   }
   if (!creds) {
@@ -423,13 +453,13 @@ async function cli() {
     privateKey: creds.privateKey || null,
     pollMs: Number(opt('poll-ms', 300)),
     maxTasks: flag('forever') ? Infinity : Number(opt('max-tasks', 0)) || Infinity,
-    memoryMb: Number(opt('memory-mb', 512)),
+    memoryMb,
     timeoutMs: Number(opt('timeout-ms', 60000)),
     log: (m) => console.log(`${m.startsWith('RAM checkpoint ') ? '' : `[worker ${creds.workerId.slice(0, 10)}] `}${redactString(m)}`),
   });
   worker.setLimits({
     maxCpuPct: Number(opt('cpu-pct', 50)),
-    maxRamMb: Number(opt('max-ram-mb', 2048)),
+    maxRamMb,
     maxBandwidthKbps: Number(opt('max-bandwidth-kbps', 1000)),
     maxConcurrent: Number(opt('max-concurrent', 1)),
   });
