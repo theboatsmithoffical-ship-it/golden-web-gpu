@@ -1,0 +1,361 @@
+//! One boot, one worker, one owner of all live leases and object data.
+
+use std::collections::VecDeque;
+use std::{fmt, io};
+
+use gw_ram_engine::discovery::{Policy, Telemetry};
+use serde::de::{self, Deserialize, MapAccess, Visitor};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::frame::Frame;
+use crate::leases::{Identity, Leases};
+use crate::objects::{ObjectStore, Publication, Write};
+
+pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
+const MAX_RECEIPTS: usize = 512;
+const REPLAY_MS: u64 = 30_000;
+
+type Checked<T> = Result<T, &'static str>;
+type Reply = Checked<(Value, Vec<u8>)>;
+
+// Consume required fields and insist on an empty map before every operation.
+// A normal JSON map would silently pick the last of two duplicate keys.
+struct Fields(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Fields;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a command object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Fields, A::Error> {
+                let mut fields = Map::new();
+                while let Some((key, value)) = input.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate field"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(Unique)
+    }
+}
+
+impl Fields {
+    fn id(&mut self, key: &str) -> Checked<String> {
+        let Some(Value::String(id)) = self.0.remove(key) else {
+            return Err("INVALID");
+        };
+        if !(1..=64).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err("INVALID");
+        }
+        Ok(id)
+    }
+
+    fn number(&mut self, key: &str) -> Checked<u64> {
+        self.0
+            .remove(key)
+            .and_then(|value| value.as_u64())
+            .filter(|&n| n <= MAX_SAFE)
+            .ok_or("INVALID")
+    }
+
+    fn deadline(&mut self, key: &str) -> Checked<u64> {
+        if !(1000..=300_000).contains(&self.number("ttlMs")?) {
+            return Err("INVALID");
+        }
+        // The coordinator's absolute deadline includes time spent in the relay.
+        // Leases checks the remaining TTL and local lifetime, never rebasing it.
+        self.number(key)
+    }
+
+    fn finish(self) -> Checked<()> {
+        if !self.0.is_empty() {
+            return Err("INVALID");
+        }
+        Ok(())
+    }
+}
+
+struct Receipt {
+    command_id: String,
+    digest: [u8; 32],
+    time_ms: u64,
+    // Never cache object bytes. Reads must pass all live fences again.
+    mutation: Option<Checked<Value>>,
+}
+
+pub(crate) struct Engine {
+    boot_id: String,
+    worker_id: Option<String>,
+    policy: Policy,
+    leases: Leases<ObjectStore>,
+    recent: VecDeque<Receipt>,
+}
+
+impl Engine {
+    pub fn new(
+        boot_id: String,
+        policy: Policy,
+        max_allocations: u64,
+        max_lifetime_ms: u64,
+    ) -> Self {
+        Self {
+            boot_id,
+            worker_id: None,
+            policy,
+            leases: Leases::new(max_allocations, max_lifetime_ms),
+            recent: VecDeque::new(),
+        }
+    }
+
+    pub fn expire(&mut self, now_ms: u64) {
+        self.leases.expire(now_ms);
+        for store in self.leases.values_mut() {
+            store.expire(now_ms);
+        }
+        while self
+            .recent
+            .front()
+            .is_some_and(|r| now_ms.saturating_sub(r.time_ms) >= REPLAY_MS)
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    fn telemetry(&mut self) -> Telemetry {
+        let mut used = 0;
+        let mut staged = 0;
+        for store in self.leases.values_mut() {
+            used += store.used();
+            staged += store.staged();
+        }
+        self.policy.report(self.leases.reserved(), used, staged)
+    }
+
+    fn admission(&mut self) -> Checked<u64> {
+        let report = self.telemetry();
+        if report.pressure {
+            return Err("PRESSURE");
+        }
+        Ok(report.contributable_bytes)
+    }
+
+    pub fn handle(&mut self, frame: Frame, now_ms: u64) -> io::Result<Frame> {
+        // Malformed JSON or an uncorrelatable request is a fatal IPC error.
+        let mut fields: Fields =
+            serde_json::from_str(&frame.header).map_err(|_| io::ErrorKind::InvalidData)?;
+        let command_id = fields
+            .id("commandId")
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        self.expire(now_ms);
+        let outcome = self.dispatch(&command_id, fields, &frame, now_ms);
+        let mut header = json!({
+            "bootId": self.boot_id, "commandId": command_id, "ok": outcome.is_ok(),
+            "telemetry": self.telemetry()
+        });
+        let bytes = match outcome {
+            Ok((result, bytes)) => {
+                header["result"] = result;
+                bytes
+            }
+            Err(code) => {
+                header["code"] = code.into();
+                header["error"] = code.into();
+                Vec::new()
+            }
+        };
+        Ok(Frame {
+            header: header.to_string(),
+            bytes,
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        command_id: &str,
+        mut fields: Fields,
+        frame: &Frame,
+        now_ms: u64,
+    ) -> Reply {
+        if fields.id("bootId")? != self.boot_id {
+            return Err("STALE");
+        }
+        let op = fields.id("op")?;
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update((frame.header.len() as u32).to_be_bytes())
+            .chain_update((frame.bytes.len() as u32).to_be_bytes())
+            .chain_update(frame.header.as_bytes())
+            .chain_update(&frame.bytes)
+            .finalize()
+            .into();
+        if let Some(receipt) = self.recent.iter().find(|r| r.command_id == command_id) {
+            if receipt.digest != digest {
+                return Err("CONFLICT");
+            }
+            if let Some(ack) = &receipt.mutation {
+                if ack.is_ok() && op != "release" {
+                    // An exact retry can recover a lost ACK, never a retired handle.
+                    self.leases
+                        .expires_at(&fields.id("allocationId")?)
+                        .ok_or("STALE")?;
+                }
+                return ack.clone().map(|result| (result, Vec::new()));
+            }
+            return self.apply(&op, fields, &frame.bytes, now_ms);
+        }
+
+        let outcome = self.apply(&op, fields, &frame.bytes, now_ms);
+        let mutation = match op.as_str() {
+            "stats" | "metadata" | "get" => None,
+            _ => Some(
+                outcome
+                    .as_ref()
+                    .map(|(result, _)| result.clone())
+                    .map_err(|&code| code),
+            ),
+        };
+        if self.recent.len() == MAX_RECEIPTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Receipt {
+            command_id: command_id.into(),
+            digest,
+            time_ms: now_ms,
+            mutation,
+        });
+        outcome
+    }
+
+    fn apply(&mut self, op: &str, mut fields: Fields, chunk: &[u8], now_ms: u64) -> Reply {
+        let writing = matches!(op, "create" | "put" | "patch");
+        if writing == chunk.is_empty() {
+            return Err("INVALID");
+        }
+        if op == "stats" {
+            fields.finish()?;
+            return Ok((json!({}), Vec::new()));
+        }
+        fields.id("requestId")?;
+        let id = Identity {
+            allocation_id: &fields.id("allocationId")?,
+            principal: &fields.id("principal")?,
+            job_id: &fields.id("jobId")?,
+            lease_version: fields.number("leaseVersion")?,
+        };
+        if id.lease_version == 0 {
+            return Err("INVALID");
+        }
+        let result = match op {
+            "reserve" => {
+                let worker = fields.id("workerId")?;
+                let bytes = fields.number("bytes")?;
+                let expires = fields.deadline("expiresAt")?;
+                fields.finish()?;
+                if self
+                    .worker_id
+                    .as_ref()
+                    .is_some_and(|bound| bound != &worker)
+                {
+                    return Err("FORBIDDEN");
+                }
+                let offer = self.admission()?;
+                self.leases.reserve(id, bytes, expires, now_ms, offer)?;
+                self.worker_id = Some(worker);
+                self.reservation(id, bytes, expires)
+            }
+            "renew" => {
+                let expires = fields.deadline("newExpiresAt")?;
+                fields.finish()?;
+                let bytes = self.leases.get_mut(id, now_ms)?.1;
+                let lease_version = self.leases.renew(id, expires, now_ms)?;
+                self.reservation(
+                    Identity {
+                        lease_version,
+                        ..id
+                    },
+                    bytes,
+                    expires,
+                )
+            }
+            "release" => {
+                fields.finish()?;
+                self.leases.release(id, now_ms)?;
+                json!({"released":true})
+            }
+            "metadata" | "get" | "delete" => {
+                let object_id = fields.id("objectId")?;
+                let (store, _) = self.leases.get_mut(id, now_ms)?;
+                return object_command(store, &object_id, op, fields);
+            }
+            "create" | "put" | "patch" => {
+                let req = Write {
+                    op,
+                    object_id: &fields.id("objectId")?,
+                    generation: fields.number("generation")?,
+                    upload_id: &fields.id("uploadId")?,
+                    total_bytes: fields.number("totalBytes")?,
+                    offset: fields.number("offset")?,
+                    chunk_offset: fields.number("chunkOffset")?,
+                };
+                fields.finish()?;
+                self.admission()?;
+                let (store, quota) = self.leases.get_mut(id, now_ms)?;
+                match store.write(req, chunk, quota, now_ms)? {
+                    Publication::Pending { next_offset } => json!({
+                        "published":false, "uploadId":req.upload_id, "nextOffset":next_offset
+                    }),
+                    Publication::Published {
+                        generation,
+                        size_bytes,
+                    } => json!({
+                        "published":true, "objectId":req.object_id, "generation":generation,
+                        "sizeBytes":size_bytes
+                    }),
+                }
+            }
+            _ => return Err("INVALID"),
+        };
+        Ok((result, Vec::new()))
+    }
+
+    fn reservation(&self, id: Identity<'_>, bytes: u64, expires: u64) -> Value {
+        json!({
+            "allocationId":id.allocation_id, "bootId":self.boot_id, "leaseVersion":id.lease_version,
+            "workerId":self.worker_id, "bytes":bytes, "expiresAt":expires
+        })
+    }
+}
+
+fn object_command(store: &mut ObjectStore, object_id: &str, op: &str, mut fields: Fields) -> Reply {
+    if op == "delete" {
+        let generation = fields.number("generation")?;
+        fields.finish()?;
+        store.delete(object_id, generation)?;
+        return Ok((json!({"deleted":true}), Vec::new()));
+    }
+    let (generation, size_bytes) = store.metadata(object_id)?;
+    let mut result = json!({"objectId":object_id, "generation":generation, "sizeBytes":size_bytes});
+    if op == "metadata" {
+        fields.finish()?;
+        return Ok((result, Vec::new()));
+    }
+    let expected = fields.number("generation")?;
+    let offset = fields.number("offset")?;
+    let length = fields.number("length")?;
+    fields.finish()?;
+    let bytes = store.read(object_id, expected, offset, length)?;
+    result["offset"] = offset.into();
+    result["length"] = length.into();
+    Ok((result, bytes))
+}
