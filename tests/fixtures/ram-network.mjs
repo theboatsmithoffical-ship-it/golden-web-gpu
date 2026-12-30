@@ -99,6 +99,7 @@ export async function startRamNetwork() {
   const bin = enginePath();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ram-'));
   const clients = [];
+  const peers = [];
   let server, db, client, worker, workerId, coordinator;
   let port = 0;
 
@@ -119,7 +120,7 @@ export async function startRamNetwork() {
   }
 
   async function close() {
-    try { await worker?.stop(false); }
+    try { await Promise.all([worker?.stop(false), ...peers.map(peer => peer.stop(false))]); }
     finally {
       try { await stopCoordinator(); }
       finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
@@ -162,8 +163,14 @@ export async function startRamNetwork() {
       },
       get db() { return db; },
       get client() { return client; },
-      telemetry() {
-        const row = db.prepare('SELECT telemetry FROM ram_providers WHERE worker_id=?').get(workerId);
+      addProvider() {
+        const creds = path.join(dir, `peer-${peers.length + 1}.json`);
+        const peer = launchWorker({ coordinator, caPath, creds, bin, register: true });
+        peers.push(peer); // Track before readiness so failed startups are cleaned up too.
+        return peer.ready;
+      },
+      telemetry(id = workerId) {
+        const row = db.prepare('SELECT telemetry FROM ram_providers WHERE worker_id=?').get(id);
         return JSON.parse(row.telemetry);
       },
       allocationStatus(id) {
