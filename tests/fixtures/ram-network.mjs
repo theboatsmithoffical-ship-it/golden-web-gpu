@@ -59,7 +59,7 @@ function provision(dir) {
   return { env, caPath, keyPathForRequester, keys };
 }
 
-function launchWorker({ coordinator, caPath, creds, bin, register, mixed = false }) {
+function launchWorker({ coordinator, caPath, creds, bin, register, mixed = false, memoryMb, maxRamMb }) {
   // Do not pass through requester configuration or log arbitrary child output.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(path|systemroot|comspec|pathext|home|userprofile|tmp|temp|tmpdir)$/i.test(name)));
@@ -67,6 +67,8 @@ function launchWorker({ coordinator, caPath, creds, bin, register, mixed = false
   // and local model discovery. Both protocols use the same CA and worker key.
   if (mixed) env.GW_USE_DOCKER = '0';
   const mode = mixed ? ['--categories', 'compute'] : ['--ram-only'];
+  if (mixed && memoryMb !== undefined) mode.push('--memory-mb', String(memoryMb));
+  if (mixed && maxRamMb !== undefined) mode.push('--max-ram-mb', String(maxRamMb));
   const child = spawn(process.execPath, [
     'src/worker.mjs', ...mode, '--ram', '--ram-mb', String(capacityMiB),
     '--ram-min-free-mb', '1', '--ram-max-pressure-pct', '100', '--ram-bin', bin,
@@ -123,7 +125,7 @@ function launchWorker({ coordinator, caPath, creds, bin, register, mixed = false
 }
 
 // Always await close() in a finally block (or register it with t.after).
-export async function startRamNetwork({ mixed = false } = {}) {
+export async function startRamNetwork({ mixed = false, memoryMb, maxRamMb } = {}) {
   const bin = enginePath();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ram-'));
   const clients = [];
@@ -176,7 +178,7 @@ export async function startRamNetwork({ mixed = false } = {}) {
     }
     async function startWorker() {
       if (worker) throw new Error('RAM worker already started');
-      worker = launchWorker({ coordinator, caPath, creds, bin, register: !workerId, mixed });
+      worker = launchWorker({ coordinator, caPath, creds, bin, register: !workerId, mixed, memoryMb, maxRamMb });
       const id = await worker.ready;
       if (workerId && id !== workerId) throw new Error('Worker identity changed on reconnect');
       workerId = id;
