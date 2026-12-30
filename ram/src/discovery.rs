@@ -41,6 +41,8 @@ pub struct Telemetry {
     pub reserved_bytes: u64,
     pub used_bytes: u64,
     pub staged_bytes: u64,
+    /// Additional workload budget after outstanding promises, before sharing limits.
+    pub host_headroom_bytes: u64,
     /// Safe additional reservations at the instant of this sample.
     pub contributable_bytes: u64,
     pub total_bytes: u64,
@@ -126,30 +128,33 @@ impl Policy {
         } else {
             0
         };
-        let remaining = (|| {
+        let headroom = (|| {
             if now == 0 || self.max_percent > 100 || self.max_pressure_pct > 100 {
                 return None;
             }
-            let room = capacity.checked_sub(reserved)?;
+            let mut budget = host.physical.budget(self)?;
+            for limit in &host.limits {
+                budget = budget.min(limit.budget(self)?);
+            }
             // Backed bytes already reduce OS availability. Only outstanding promises
             // reduce headroom again; the owner cap applies to the whole reservation.
             let unbacked = reserved.checked_sub(used)?.checked_sub(staged)?;
-            host.pools().try_fold(room, |left, pool| {
-                Some(left.min(pool.budget(self)?.checked_sub(unbacked)?))
-            })
+            budget.checked_sub(unbacked)
         })();
+        let host_headroom_bytes = headroom.unwrap_or(0);
         Telemetry {
             capacity_bytes: capacity,
             reserved_bytes: reserved,
             used_bytes: used,
             staged_bytes: staged,
-            contributable_bytes: remaining.unwrap_or(0),
+            host_headroom_bytes,
+            contributable_bytes: capacity.saturating_sub(reserved).min(host_headroom_bytes),
             total_bytes: total,
             available_bytes: available,
             host_used_bytes: total.saturating_sub(available),
             swap_used_bytes: host.swap_used,
             pressure_pct: host.pools().map(Pool::pressure_pct).max().unwrap_or(100),
-            pressure: remaining.is_none(),
+            pressure: headroom.is_none(),
             sampled_at: now,
             platform: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
