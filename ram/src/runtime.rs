@@ -89,8 +89,9 @@ impl Fields {
         if hex.len() != hash.len() * 2 {
             return None;
         }
-        for (byte, pair) in hash.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        for (byte, &[high, low]) in hash.iter_mut().zip(pairs) {
+            *byte = (nibble(high)? << 4) | nibble(low)?;
         }
         Some(hash)
     }
