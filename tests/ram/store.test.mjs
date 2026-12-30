@@ -15,10 +15,10 @@ function sample(reservedBytes = 0, overrides = {}) {
   };
 }
 
-function setup(t) {
+function setup(t, maxRequesterBytes) {
   const db = openDb(':memory:');
   t.after(() => db.close());
-  const store = createRamStore(db);
+  const store = createRamStore(db, { maxRequesterBytes });
   store.report('worker', 'boot', sample(), now, true);
   const busy = new Map();
   const begin = (header, principal = 'alice', bytes = 0) =>
@@ -155,4 +155,83 @@ test('expiry cannot be undone by a late renewal even before a sweep', t => {
   store.sweep(now + 1000);
   assert.equal(allocation().status, 'expired');
   assert.equal(allocation().lease_version, 1);
+});
+
+test('requester byte limits accept only positive safe decimal integers', t => {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  for (const maxRequesterBytes of ['', '0', '1.5', '-1', ' 2', '1e3', '0xff', '9007199254740992']) {
+    assert.throws(() => createRamStore(db, { maxRequesterBytes }), /GW_RAM_MAX_REQUESTER_BYTES/);
+  }
+  createRamStore(db, { maxRequesterBytes: String(Number.MAX_SAFE_INTEGER) }).close();
+});
+
+test('one principal shares an atomic byte limit across workers and jobs, including pending reservations', t => {
+  const { db, store, begin, busy, allocation } = setup(t, '100');
+  store.report('second', 'boot2', sample(), now, true);
+  store.report('third', 'boot3', sample(), now, true);
+  const pendingBytes = () => db.prepare(`SELECT sum(pending_bytes) AS n FROM ram_receipts
+    WHERE principal='alice'`).get().n;
+  const first = { ...reserve, workerId: 'worker' };
+  const second = { ...reserve, workerId: 'second', jobId: 'other', bytes: 20 };
+  const slot = begin(first);
+  busy.set(slot.workerId, slot);
+  assert.equal(begin(first).waiting, slot.command.commandId);
+  assert.equal(begin({ ...second, requestId: 'over', bytes: 21 }).outcome.code, 'CAPACITY');
+  assert.equal(pendingBytes(), 80);
+  const pending = begin(second);
+  busy.set(pending.workerId, pending);
+  assert.equal(pendingBytes(), 100);
+  assert.equal(allocation(), undefined);
+
+  const accepted = complete(store, slot, leaseFor(slot));
+  busy.delete(slot.workerId);
+  assert.deepEqual(begin(first).outcome, accepted);
+  assert.equal(allocation().status, 'active');
+  assert.equal(pendingBytes(), 20);
+  const extra = { ...reserve, workerId: 'third', requestId: 'extra', bytes: 1 };
+  assert.equal(begin(extra).outcome.code, 'CAPACITY');
+  const other = begin(extra, 'bob');
+  assert.equal(other.workerId, 'third');
+  store.cancel(other, 'TIMEOUT');
+
+  const refusal = store.complete(pending, { commandId: pending.command.commandId, bootId: 'boot2',
+    ok: false, code: 'CAPACITY', error: 'full', telemetry: sample() }, 0, 'refused', now);
+  busy.delete(pending.workerId);
+  assert.deepEqual(begin(second).outcome, refusal);
+  assert.equal(pendingBytes(), 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM ram_allocations').get().n, 1);
+  const retry = begin({ ...second, requestId: 'new' });
+  assert.equal(retry.workerId, 'second');
+  store.cancel(retry, 'TIMEOUT');
+  assert.equal(pendingBytes(), 0);
+
+  const release = begin({ op: 'release', requestId: 'release', jobId: 'job',
+    allocationId: slot.command.allocationId, bootId: 'boot', leaseVersion: 1 });
+  assert.equal(begin({ ...second, requestId: 'early', bytes: 100 }).outcome.code, 'CAPACITY');
+  complete(store, release, { released: true }, sample());
+  assert.equal(allocation().status, 'released');
+  assert.equal(begin({ ...second, requestId: 'after', bytes: 100 }).workerId, 'second');
+});
+
+test('failed probes preserve active reservations under pressure while allowing confirmed cleanup', t => {
+  const { store, begin, allocation } = setup(t);
+  const slot = begin(reserve);
+  complete(store, slot, leaseFor(slot));
+  const failed = sample(80, { pressure: true, capacityBytes: 0, contributableBytes: 0,
+    availableBytes: 0, hostUsedBytes: 0, totalBytes: 0, pressurePct: 100 });
+  for (const invalid of [{ pressure: false }, { contributableBytes: 1 }]) {
+    assert.throws(() => store.report('worker', 'boot', { ...failed, ...invalid }, now), { code: 'INVALID' });
+  }
+  store.report('worker', 'boot', failed, now);
+  const ref = { jobId: 'job', allocationId: slot.command.allocationId, bootId: 'boot', leaseVersion: 1 };
+  assert.equal(begin({ ...reserve, requestId: 'more' }).outcome.code, 'PRESSURE');
+  const write = { ...ref, op: 'create', requestId: 'write', objectId: 'o', generation: 0,
+    uploadId: 'u', totalBytes: 1, offset: 0, chunkOffset: 0 };
+  assert.equal(begin(write, 'alice', 1).outcome.code, 'PRESSURE');
+  const release = begin({ ...ref, op: 'release', requestId: 'cleanup' });
+  store.deliverable(release, now);
+  assert.equal(allocation().status, 'active');
+  complete(store, release, { released: true }, { ...failed, reservedBytes: 0 });
+  assert.equal(allocation().status, 'released');
 });
