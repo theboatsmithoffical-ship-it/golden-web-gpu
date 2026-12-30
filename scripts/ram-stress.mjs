@@ -4,6 +4,7 @@ import { hash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { validateTelemetry, validId } from '../src/ram/commands.mjs';
 import { startRamEngine } from '../src/ram/engine.mjs';
 import { MAX_CHUNK } from '../src/ram/wire.mjs';
 import { integer, reportError } from './ram-client-config.mjs';
@@ -58,25 +59,60 @@ function ledger(net) {
     (SELECT coalesce(sum(pending_bytes),0) FROM ram_receipts) AS pendingBytes`).get();
 }
 
+function observeHeadroom(stats, t) {
+  stats.samples++;
+  stats.minHostHeadroomBytes = Math.min(stats.minHostHeadroomBytes ?? t.hostHeadroomBytes, t.hostHeadroomBytes);
+  stats.minAvailableBytes = Math.min(stats.minAvailableBytes ?? t.availableBytes, t.availableBytes);
+}
+
 async function exercise(net, probe, report, signal) {
   const { workerId, capacityBytes, client } = net;
-  const { totals, denials, peak, cleanup } = report;
+  const { totals, denials, peak, headroom, cleanup } = report;
   const contenders = [client, net.clientFor({ jobId: net.otherJobId })];
   const slot = { workerId, bytes: 2 * size, ttlMs: limitsMs.lease };
+  const provider = net.db.prepare(`SELECT boot_id, active, last_seen, fresh_until, telemetry
+    FROM ram_providers WHERE worker_id=?`);
+  let currentBoot, lastSampledAt, lastSeq = 0;
 
-  function usage(reserved, used = 0, staged = 0) {
-    const t = net.telemetry();
+  function usage(reserved, used = 0, staged = 0, active = 1) {
+    const row = provider.get(workerId);
+    check(row?.active === active && validId(row.boot_id), 'provider state');
+    currentBoot ??= row.boot_id;
+    check(row.boot_id === currentBoot, 'provider boot');
+    const t = validateTelemetry(JSON.parse(row.telemetry));
     const counters = { reservedBytes: t.reservedBytes, usedBytes: t.usedBytes, stagedBytes: t.stagedBytes };
-    for (const key of Object.keys(counters)) peak[key] = Math.max(peak[key], counters[key]);
     report.lastSample = counters;
     totals.samples++;
     check(t.capacityBytes === capacityBytes && t.reservedBytes === reserved && t.usedBytes === used &&
       t.stagedBytes === staged && used + staged <= reserved && t.contributableBytes <= capacityBytes - reserved,
       'provider accounting');
+    if (!active) return; // Withdrawal rechecks the last counters, not a new signed report.
+
+    const now = Date.now();
+    check(row.last_seen <= now && now < row.fresh_until && t.sampledAt <= now && now - t.sampledAt < 25_000 &&
+      t.sampledAt >= (lastSampledAt ?? 0), 'provider freshness');
+    check(Number.isSafeInteger(t.reportSeq) && t.reportSeq > lastSeq, 'provider report sequence');
+    check(!t.pressure && t.pressurePct < 100, 'provider pressure');
+    // Backed bytes already reduce OS availability. The signed budget must
+    // leave room for the free floor and the outstanding unbacked promises.
+    const unbacked = reserved - used - staged;
+    check(t.availableBytes >= headroom.minFreeBytes && t.hostHeadroomBytes > 0 &&
+      t.hostHeadroomBytes <= t.availableBytes - headroom.minFreeBytes - unbacked &&
+      t.contributableBytes <= t.hostHeadroomBytes, 'provider headroom');
+
+    for (const key of Object.keys(counters)) peak[key] = Math.max(peak[key], counters[key]);
+    if (lastSampledAt !== undefined) {
+      headroom.maxSampleGapMs = Math.max(headroom.maxSampleGapMs ?? 0, t.sampledAt - lastSampledAt);
+    }
+    headroom.maxSampleAgeMs = Math.max(headroom.maxSampleAgeMs ?? 0, now - t.sampledAt);
+    lastSampledAt = t.sampledAt;
+    lastSeq = t.reportSeq;
+    observeHeadroom(headroom, t);
+    if (t.stagedBytes > 0) observeHeadroom(headroom.staged, t);
   }
 
   function clean(providers = 1) {
-    usage(0);
+    usage(0, 0, 0, providers);
     const state = ledger(net);
     check(state.providers === providers && !state.allocations && !state.objects && !state.pending &&
       !state.pendingBytes, 'coordinator accounting');
@@ -84,7 +120,7 @@ async function exercise(net, probe, report, signal) {
   }
 
   function confirmed(lease, bytes) {
-    check(lease.workerId === workerId && lease.bytes === bytes && Date.now() < lease.expiresAt &&
+    check(lease.workerId === workerId && lease.bootId === currentBoot && lease.bytes === bytes && Date.now() < lease.expiresAt &&
       net.allocationStatus(lease.allocationId) === 'active', 'unconfirmed reservation');
     totals.allocations++;
     return lease;
@@ -193,7 +229,10 @@ async function exercise(net, probe, report, signal) {
   const start = performance.now();
   for (let i = 0; i < report.requested.cycles; i++) {
     signal.throwIfAborted();
+    const stagedBefore = headroom.staged.samples;
     await cycle(i);
+    check(headroom.staged.samples > stagedBefore, 'missing staged headroom sample');
+    headroom.staged.cycles++;
     report.cycles++;
     report.rss.firstCycleBytes ??= process.memoryUsage.rss();
     report.rss.lastCycleBytes = process.memoryUsage.rss();
@@ -230,6 +269,8 @@ async function exercise(net, probe, report, signal) {
     report.phase = 'recovery';
     await net.startWorker();
     check(net.allocationStatus(old.lease.allocationId) === 'lost', 'lost lease');
+    currentBoot = undefined;
+    lastSeq = 0; // Signed sequences restart only on a fresh boot.
     clean();
     held = await publish(await reserve(old.lease.bytes), i);
     check(held.lease.bootId !== old.lease.bootId && held.lease.allocationId !== old.lease.allocationId, 'old boot');
@@ -276,6 +317,13 @@ async function run(requested) {
       abandonedReclaimed: 0, crashes: 0, samples: 0 },
     denials: { pressure: 0, lastSlot: 0, full: 0, generation: 0, overwrite: 0, boot: 0, expired: 0, withdrawn: 0 },
     peak: { reservedBytes: 0, usedBytes: 0, stagedBytes: 0 },
+    headroom: {
+      scope: 'signed active service provider reports; excludes pressure probe and retired accounting check',
+      cadence: 'accounting checkpoints including open PUTs; observed extrema only',
+      minFreeBytes: MiB, // tests/fixtures/ram-network.mjs: --ram-min-free-mb 1
+      samples: 0, minHostHeadroomBytes: null, minAvailableBytes: null, maxSampleAgeMs: null, maxSampleGapMs: null,
+      staged: { samples: 0, cycles: 0, minHostHeadroomBytes: null, minAvailableBytes: null },
+    },
     rss: { scope: 'runner Node process (requesters + coordinator only)', startBytes: process.memoryUsage.rss() },
     cleanup: { zeroChecks: 0, maxCycleReleaseMs: 0, networkClosed: false, probeClosed: false },
   };
