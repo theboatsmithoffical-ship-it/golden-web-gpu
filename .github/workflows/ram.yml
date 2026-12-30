@@ -1,0 +1,35 @@
+name: RAM
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GW_USE_DOCKER: '0'
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - if: runner.os == 'macOS'
+        run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: |
+          if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+            "$env:ProgramFiles\Git\usr\bin" >> $env:GITHUB_PATH
+          }
+      - run: openssl version
+      - run: npm ci --omit=optional
+      - run: npm test
+      - run: npm run ram:test
