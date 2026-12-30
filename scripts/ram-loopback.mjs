@@ -145,12 +145,17 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs, demoBytes) {
     async function invoke(name, args, timeoutMs, env = clientEnv) {
       requester = startNode([`scripts/ram-${name}.mjs`, ...args], env);
       const code = await watch(requester.done, timeoutMs, name);
-      if (code !== 0) throw new LoopbackError(`RAM ${name} failed`);
+      // Keep the requester failure visible even if release or withdrawal checks also fail.
+      if (code !== 0) {
+        process.exitCode = code > 0 ? code : 1;
+        console.error(`RAM ${name} failed`);
+      }
       checkProvider(db, workerId, `after-${name}-release`, cap);
+      return code === 0;
     }
     const demoEnv = { ...clientEnv };
     if (demoBytes !== undefined) demoEnv.GW_RAM_DEMO_BYTES = demoBytes;
-    await invoke('demo', [], 180_000, demoEnv);
+    if (!(await invoke('demo', [], 180_000, demoEnv))) return;
     if (benchmarkArgs) await invoke('benchmark', ['--topology', 'loopback', ...benchmarkArgs], 900_000);
   } finally {
     // Keep the coordinator up while the provider stops its engine and sends bye.
@@ -215,5 +220,5 @@ async function main() {
 
 await main().catch(error => {
   console.error(error instanceof LoopbackError ? error.message : 'RAM loopback failed. Check --help and installation.');
-  process.exitCode = 1;
+  process.exitCode ||= 1;
 });
