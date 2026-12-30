@@ -26,6 +26,7 @@ export function createRamRelay({
   let accepted = false;
   let failure = null;
   let telemetry = null;
+  let reportSeq = 0;
 
   function engineExited() {
     if (signal.aborted) return;
@@ -42,8 +43,11 @@ export function createRamRelay({
         !Number.isSafeInteger(sample.sampledAt) || Math.abs(Date.now() - sample.sampledAt) > 25_000) {
       throw new Error('Invalid or stale RAM engine telemetry');
     }
-    telemetry = sample;
-    return reply;
+    // Sequence new samples per boot, including command redeliveries. Stamp the
+    // outbound copy once so a transport retry preserves the exact result digest.
+    if (reportSeq === Number.MAX_SAFE_INTEGER) throw new Error('RAM report sequence exhausted');
+    telemetry = { ...sample, reportSeq: ++reportSeq };
+    return { header: { ...reply.header, telemetry }, bytes: reply.bytes };
   }
 
   async function report() {
