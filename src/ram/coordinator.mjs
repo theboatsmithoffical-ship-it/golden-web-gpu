@@ -3,7 +3,7 @@ import { resolveTls } from '../tls.mjs';
 import { createRamAuthorization } from './authorization.mjs';
 import { validateCommand, validId } from './commands.mjs';
 import { check, fields, statusOf } from './confirmation.mjs';
-import { createRamStore } from './store.mjs';
+import { createRamStore, ReportSequenceError } from './store.mjs';
 import { decodeFrame, encodeFrame, readFrame } from './wire.mjs';
 
 const TYPE = 'application/octet-stream';
@@ -151,7 +151,9 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
     let outcome;
     try { outcome = store.complete(slot, header, bytes.length, hash, now, bytes.length ? digest(bytes) : undefined); }
     catch (err) {
-      cancel(slot, 'UNAVAILABLE');
+      // A newer poll can overtake a delayed result. Keep the original deadline
+      // and pending command so a fresh redelivery can still confirm it.
+      if (!(err instanceof ReportSequenceError)) cancel(slot, 'UNAVAILABLE');
       throw err;
     }
     finish(slot, outcome, bytes);
