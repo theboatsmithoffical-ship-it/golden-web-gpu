@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use sha2::{Digest, Sha256};
+
+pub type Checksum = sha2::digest::Output<Sha256>;
+
 const MAX_CHUNK: usize = 262_144;
 const MAX_OBJECT: u64 = 67_108_864;
 const MAX_IDS: usize = 4096;
@@ -19,6 +23,10 @@ pub struct Write<'a> {
     pub total_bytes: u64,
     pub offset: u64,
     pub chunk_offset: u64,
+    // Missing or malformed claims must also reach the store so that a bad
+    // final frame can release its staging. Neither claim is optional on wire.
+    pub chunk_sha256: Option<Checksum>,
+    pub upload_sha256: Option<Checksum>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,6 +128,55 @@ impl Bytes {
 struct Object {
     generation: u64,
     data: Bytes,
+    sha256: Checksum,
+    page_hashes: Vec<Checksum>,
+}
+
+impl Object {
+    fn verified_page(&self, index: usize) -> Result<&[u8], &'static str> {
+        let page = &self.data.pages[index];
+        if Sha256::digest(page) != self.page_hashes[index] {
+            return Err("INVALID");
+        }
+        Ok(page)
+    }
+
+    // A patch must not bless corruption elsewhere in the object by computing
+    // a new checksum over a damaged base. Verify before the first overwrite.
+    fn verify_base(&self) -> Result<(), &'static str> {
+        let mut hash = Sha256::new();
+        for i in 0..self.data.pages.len() {
+            hash.update(self.verified_page(i)?);
+        }
+        if hash.finalize() != self.sha256 {
+            return Err("INVALID");
+        }
+        Ok(())
+    }
+
+    fn patch(&mut self, generation: u64, offset: u64, prefix: &Bytes, last: &[u8]) {
+        let mut cursor = offset;
+        for page in &prefix.pages {
+            self.data.overwrite(cursor, page);
+            cursor += page.len() as u64;
+        }
+        self.data.overwrite(cursor, last);
+        for (i, _) in Bytes::spans(offset, prefix.len as usize + last.len()) {
+            self.page_hashes[i] = Sha256::digest(&self.data.pages[i]);
+        }
+        self.sha256 = self.data.digest_with(&[]);
+        self.generation = generation;
+    }
+}
+
+impl Bytes {
+    fn digest_with(&self, tail: &[u8]) -> Checksum {
+        let mut hash = Sha256::new();
+        for page in &self.pages {
+            hash.update(page);
+        }
+        hash.chain_update(tail).finalize()
+    }
 }
 
 #[derive(Default)]
@@ -147,7 +204,20 @@ struct Plan {
 struct Upload {
     plan: Plan,
     data: Bytes,
+    sha256: Checksum,
     last_ms: u64,
+}
+
+impl Upload {
+    fn discard(&self, slots: &mut HashMap<Id, Slot>, staged: &mut u64) {
+        *staged -= self.data.len;
+        let id = &self.plan.object_id;
+        if self.plan.change == Change::Create {
+            slots.remove(id);
+        } else if let Some(slot) = slots.get_mut(id) {
+            slot.upload_id = None;
+        }
+    }
 }
 
 /// One allocation owns all committed objects, tombstones and partial uploads.
@@ -173,13 +243,7 @@ impl ObjectStore {
             if now_ms.saturating_sub(upload.last_ms) < IDLE_MS {
                 return true;
             }
-            self.staged -= upload.data.len;
-            let id = &upload.plan.object_id;
-            if upload.plan.change == Change::Create {
-                self.slots.remove(id);
-            } else if let Some(slot) = self.slots.get_mut(id) {
-                slot.upload_id = None;
-            }
+            upload.discard(&mut self.slots, &mut self.staged);
             false
         });
     }
@@ -194,6 +258,10 @@ impl ObjectStore {
     pub fn metadata(&self, object_id: &str) -> Result<(u64, u64), &'static str> {
         let object = self.current(&Id::parse(object_id)?)?;
         Ok((object.generation, object.data.len))
+    }
+
+    pub fn object_sha256(&self, object_id: &str) -> Result<Checksum, &'static str> {
+        Ok(self.current(&Id::parse(object_id)?)?.sha256)
     }
 
     pub fn read(
@@ -213,7 +281,7 @@ impl ObjectStore {
         out.try_reserve_exact(length as usize)
             .map_err(|_| "CAPACITY")?;
         for (page, range) in Bytes::spans(offset, length as usize) {
-            out.extend_from_slice(&object.data.pages[page][range]);
+            out.extend_from_slice(&object.verified_page(page)?[range]);
         }
         Ok(out)
     }
@@ -287,6 +355,33 @@ impl ObjectStore {
         Ok(())
     }
 
+    fn verify_write(
+        &self,
+        req: &Write<'_>,
+        chunk: &[u8],
+        prefix: Option<&Upload>,
+        plan: &Plan,
+        complete: bool,
+    ) -> Result<Checksum, &'static str> {
+        let expected = req.upload_sha256.ok_or("INVALID")?;
+        let actual = Sha256::digest(chunk);
+        if req.chunk_sha256 != Some(actual) || prefix.is_some_and(|u| u.sha256 != expected) {
+            return Err("INVALID");
+        }
+        if complete {
+            // Re-read the actual staged pages, not just a running hash of frames.
+            // For a patch the upload covers only the replacement bytes.
+            let assembled = prefix.map_or(actual, |u| u.data.digest_with(chunk));
+            if assembled != expected {
+                return Err("INVALID");
+            }
+            if matches!(plan.change, Change::Patch(_)) {
+                self.current(&plan.object_id)?.verify_base()?;
+            }
+        }
+        Ok(expected)
+    }
+
     pub fn write(
         &mut self,
         req: Write<'_>,
@@ -313,7 +408,8 @@ impl ObjectStore {
 
         self.expire(now_ms);
         let first = req.chunk_offset == 0;
-        if let Some(upload) = self.uploads.get(&upload_id) {
+        let prefix = self.uploads.get(&upload_id);
+        if let Some(upload) = prefix {
             if upload.plan != plan || upload.data.len != req.chunk_offset {
                 return Err("CONFLICT");
             }
@@ -332,6 +428,24 @@ impl ObjectStore {
             return Err("CAPACITY");
         }
         let complete = next_offset == req.total_bytes;
+        let sha256 = match self.verify_write(&req, chunk, prefix, &plan, complete) {
+            Ok(hash) => hash,
+            Err(code) => {
+                // Only a contiguous final frame for this exact plan can abort it.
+                if complete {
+                    if let Some(upload) = self.uploads.remove(&upload_id) {
+                        upload.discard(&mut self.slots, &mut self.staged);
+                    }
+                }
+                return Err(code);
+            }
+        };
+        let mut page_hashes = Vec::new();
+        if complete && !matches!(plan.change, Change::Patch(_)) {
+            page_hashes
+                .try_reserve_exact((req.total_bytes as usize).div_ceil(MAX_CHUNK))
+                .map_err(|_| "CAPACITY")?;
+        }
         let creating = first && plan.change == Change::Create;
         if creating {
             self.slots.try_reserve(1).map_err(|_| "CAPACITY")?;
@@ -343,6 +457,7 @@ impl ObjectStore {
         let mut fresh = Upload {
             plan,
             data: Bytes::default(),
+            sha256,
             last_ms: now_ms,
         };
         let upload = self.uploads.get_mut(&upload_id).unwrap_or(&mut fresh);
@@ -367,19 +482,21 @@ impl ObjectStore {
         // No fallible allocations during publication. The exclusive borrow keeps
         // all patch fragments and the generation change atomic to readers.
         let size_bytes = match plan.change {
-            Change::Patch(mut offset) => {
+            Change::Patch(offset) => {
                 let object = slot.current.as_mut().ok_or("NOT_FOUND")?;
-                for page in &upload.data.pages {
-                    object.data.overwrite(offset, page);
-                    offset += page.len() as u64;
-                }
-                object.data.overwrite(offset, chunk);
-                object.generation = generation;
+                object.patch(generation, offset, &upload.data, chunk);
                 object.data.len
             }
             Change::Create | Change::Put => {
                 let data = std::mem::take(&mut upload.data);
-                if let Some(old) = slot.current.replace(Object { generation, data }) {
+                page_hashes.extend(data.pages.iter().map(Sha256::digest));
+                let object = Object {
+                    generation,
+                    data,
+                    sha256,
+                    page_hashes,
+                };
+                if let Some(old) = slot.current.replace(object) {
                     self.used -= old.data.len;
                 }
                 self.used += req.total_bytes;
