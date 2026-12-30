@@ -26,12 +26,15 @@ rustc --version
 cargo build --manifest-path ram/Cargo.toml --locked
 ```
 
-Build on B and on any machine running integration tests. The default debug
-binary is `ram/target/debug/gw-ram-engine` (`gw-ram-engine.exe` on Windows).
-Use its actual absolute path if the Cargo target directory differs.
+Build on B and on any machine running integration tests. `npm run ram:build`
+is a shortcut for the locked Cargo build above. The default debug binary is
+`ram/target/debug/gw-ram-engine` (`gw-ram-engine.exe` on Windows). Use its actual
+absolute path if the Cargo target directory differs.
 
-Run the checks separately in a clean environment. Record exits, counts, failures
-and skips; `npm test` alone is not evidence for the nested RAM integration suite.
+In a clean environment, `npm run ram:test` runs the build, Rust tests and nested
+RAM integration tests in order, stopping on failure. The first two commands
+below run those tests individually after a build. Run `npm test` and the secret
+scan separately. Record exits, counts, failures and skips.
 
 ```bash
 cargo test --manifest-path ram/Cargo.toml --locked
