@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { rootCertificates } from 'node:tls';
 import { readRamOptions } from '../src/ram/provider.mjs';
 import { createRamRelay } from '../src/ram/relay.mjs';
+import { createWorker } from '../src/worker.mjs';
 
 const coordinator = 'https://127.0.0.1:1';
 const worker = path.resolve(import.meta.dirname, '../src/worker.mjs');
@@ -104,4 +105,96 @@ test('an invalid engine path or a child exiting before stats cannot start a prov
   await assert.rejects(relay.start(), /RAM engine/);
   assert.equal(relay.status().running, false);
   assert.equal(relay.status().telemetry, null);
+});
+
+// Stand in for the two outbound APIs to exercise owner control without a
+// coordinator or sidecar. Completion represents both child exit and signed bye.
+function ownerSession({ holdStop, holdHeartbeat } = {}) {
+  const events = [];
+  const ready = Promise.withResolvers();
+  const heartbeat = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  let running = false;
+  const ram = {
+    coordinator, only: !holdHeartbeat, capacityBytes: 8 * 1024 ** 2,
+    async fetchImpl(url, { body }) {
+      if (url.endsWith('/heartbeat')) {
+        heartbeat.resolve();
+        await holdHeartbeat;
+        return Response.json({ ok: true });
+      }
+      assert.ok(url.endsWith('/status'));
+      const { status } = JSON.parse(body);
+      events.push(status);
+      return Response.json({ ok: true, status });
+    },
+    createRelay: () => ({
+      async start() { events.push('start'); running = true; },
+      async stop() {
+        events.push('withdraw');
+        running = false;
+        await holdStop;
+        finished.resolve(null);
+      },
+      status: () => ({ running }),
+      done: finished.promise,
+    }),
+  };
+  const host = createWorker({ coordinator, workerId: 'w_test', privateKey: privateKey(), ram, onRamReady: ready.resolve });
+  return { host, events, ready: ready.promise, heartbeat: heartbeat.promise };
+}
+
+test('RAM-only shutdown waits for local reclamation and bye before final compute status', async () => {
+  const cleanup = Promise.withResolvers();
+  const { host, ready, events } = ownerSession({ holdStop: cleanup.promise });
+  const run = host.start();
+  await ready;
+  const stop = host.stop();
+  assert.deepEqual(events, ['paused', 'start', 'withdraw']);
+  assert.equal(host.hostStatus().ram.running, false);
+  cleanup.resolve();
+  await Promise.all([stop, run]);
+  assert.deepEqual(events, ['paused', 'start', 'withdraw', 'stopped']);
+});
+
+test('pause, disconnect and host limit reductions end the boot; resume does not re-opt in', async () => {
+  for (const withdraw of [host => host.pause(), host => host.disconnect(), host => host.setLimits({ maxRamMb: 4 })]) {
+    const { host, ready, events } = ownerSession();
+    const run = host.start();
+    await ready;
+    await withdraw(host);
+    host.resume();
+    await run;
+    assert.equal(host.hostStatus().ram.restartRequired, true);
+    assert.deepEqual(events, ['paused', 'start', 'withdraw']);
+  }
+});
+
+test('a host cap below the offer or a pause during startup prevents hello', async () => {
+  for (const capped of [true, false]) {
+    const { host, events } = ownerSession();
+    if (capped) host.setLimits({ maxRamMb: 1 });
+    const run = host.start();
+    if (!capped) { host.pause(); host.resume(); }
+    await run;
+    assert.deepEqual(events, ['paused']);
+  }
+});
+
+test('schedule expiry withdraws RAM even while the compute heartbeat is blocked', async t => {
+  const now = new Date(2026, 0, 2, 12, 0, 59, 500).getTime();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const pending = Promise.withResolvers();
+  const { host, heartbeat, events } = ownerSession({ holdHeartbeat: pending.promise });
+  host.setLimits({ schedule: { start: '12:00', end: '12:00' } });
+  const run = host.start();
+  await heartbeat;
+  assert.equal(host.hostStatus().ram.running, true);
+  t.mock.timers.tick(500);
+  assert.equal(host.hostStatus().withinSchedule, false);
+  assert.equal(host.hostStatus().ram.running, false);
+  assert.deepEqual(events, ['online', 'start', 'withdraw']);
+  await host.disconnect();
+  pending.resolve();
+  await run;
 });
