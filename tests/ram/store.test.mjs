@@ -15,10 +15,10 @@ function sample(reservedBytes = 0, overrides = {}) {
   };
 }
 
-function setup(t, maxRequesterBytes) {
+function setup(t, maxRequesterBytes, maxJobBytes) {
   const db = openDb(':memory:');
   t.after(() => db.close());
-  const store = createRamStore(db, { maxRequesterBytes });
+  const store = createRamStore(db, { maxRequesterBytes, maxJobBytes });
   store.report('worker', 'boot', sample(), now, true);
   const busy = new Map();
   const begin = (header, principal = 'alice', bytes = 0) =>
@@ -157,13 +157,14 @@ test('expiry cannot be undone by a late renewal even before a sweep', t => {
   assert.equal(allocation().lease_version, 1);
 });
 
-test('requester byte limits accept only positive safe decimal integers', t => {
+test('requester and job byte limits accept only positive safe decimal integers', t => {
   const db = openDb(':memory:');
   t.after(() => db.close());
-  for (const maxRequesterBytes of ['', '0', '1.5', '-1', ' 2', '1e3', '0xff', '9007199254740992']) {
-    assert.throws(() => createRamStore(db, { maxRequesterBytes }), /GW_RAM_MAX_REQUESTER_BYTES/);
+  for (const value of ['', '0', '1.5', '-1', ' 2', '1e3', '0xff', '9007199254740992']) {
+    assert.throws(() => createRamStore(db, { maxRequesterBytes: value }), /GW_RAM_MAX_REQUESTER_BYTES/);
+    assert.throws(() => createRamStore(db, { maxJobBytes: value }), /GW_RAM_MAX_JOB_BYTES/);
   }
-  createRamStore(db, { maxRequesterBytes: String(Number.MAX_SAFE_INTEGER) }).close();
+  createRamStore(db, { maxRequesterBytes: String(Number.MAX_SAFE_INTEGER), maxJobBytes: '1' }).close();
 });
 
 test('one principal shares an atomic byte limit across workers and jobs, including pending reservations', t => {
@@ -212,6 +213,37 @@ test('one principal shares an atomic byte limit across workers and jobs, includi
   complete(store, release, { released: true }, sample());
   assert.equal(allocation().status, 'released');
   assert.equal(begin({ ...second, requestId: 'after', bytes: 100 }).workerId, 'second');
+});
+
+test('a job shares its byte cap across workers but not across principals or sibling jobs', t => {
+  const { store, begin, busy } = setup(t, '200', '100');
+  for (const id of ['second', 'third', 'fourth']) store.report(id, `boot_${id}`, sample(), now, true);
+  const first = { ...reserve, workerId: 'worker' };
+  const active = begin(first);
+  const accepted = complete(store, active, leaseFor(active));
+  assert.deepEqual(begin(first).outcome, accepted);
+  const last = { ...reserve, workerId: 'second', requestId: 'last', bytes: 20 };
+  const pending = begin(last);
+  busy.set(pending.workerId, pending);
+  assert.equal(begin(last).waiting, pending.command.commandId);
+  const over = { ...reserve, workerId: 'third', requestId: 'over', bytes: 1 };
+  assert.equal(begin(over).outcome.code, 'CAPACITY');
+
+  const sibling = begin({ ...over, jobId: 'other', bytes: 100 });
+  assert.equal(sibling.workerId, 'third');
+  busy.set(sibling.workerId, sibling);
+  const differentOwner = begin({ ...over, workerId: 'fourth', bytes: 100 }, 'bob');
+  assert.equal(differentOwner.workerId, 'fourth');
+  busy.set(differentOwner.workerId, differentOwner);
+
+  const refusal = store.complete(pending, { commandId: pending.command.commandId, bootId: 'boot_second',
+    ok: false, code: 'CAPACITY', error: 'full', telemetry: sample() }, 0, 'refused', now);
+  busy.delete(pending.workerId);
+  assert.deepEqual(begin(last).outcome, refusal);
+  const replacement = begin({ ...last, requestId: 'replacement' });
+  assert.equal(replacement.workerId, 'second');
+  store.cancel(replacement, 'TIMEOUT');
+  assert.equal(begin({ ...last, requestId: 'after-timeout' }).workerId, 'second');
 });
 
 test('failed probes preserve active reservations under pressure while allowing confirmed cleanup', t => {
