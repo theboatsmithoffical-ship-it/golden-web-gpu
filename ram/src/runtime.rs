@@ -651,6 +651,59 @@ mod tests {
     }
 
     #[test]
+    fn repeated_pressure_cycles_require_fresh_recovery_on_the_same_boot() {
+        let mut engine = Engine::new("boot".into(), Policy::default(), 1, 300_000);
+        for cycle in 0..12 {
+            // Allow the 15 s lease and its 300 s tombstone to expire before reusing ID.
+            let now = cycle * 315_000;
+            let reserve = |step: &str| {
+                json!({"op":"reserve", "commandId":format!("{step}{cycle}"), "leaseVersion":1,
+                    "ttlMs":15_000, "expiresAt":now + 15_000, "workerId":"worker", "bytes":64})
+            };
+            engine.sample = unsafe_sample;
+            assert_eq!(engine.admission(), Err("PRESSURE"));
+            engine.sample = healthy;
+            let early = send(&mut engine, reserve("early"), &[], now);
+            assert_eq!(early["code"], "PRESSURE");
+            assert_eq!(early["telemetry"]["pressure"], true);
+            assert_eq!(early["telemetry"]["contributableBytes"], 0);
+            assert_eq!(early["telemetry"]["reservedBytes"], 0);
+
+            // Drive this engine's gate from the first healthy poll without sleeping.
+            let first = engine.pressure.healthy_since.unwrap();
+            let at = |ms| first + Duration::from_millis(ms);
+            for ms in [1000, 2000, 3000, 4000] {
+                assert!(engine.pressure.observe(at(ms), false));
+            }
+            let restart = if cycle % 2 == 0 {
+                assert!(engine.pressure.observe(at(5000), true));
+                6000
+            } else {
+                6001 // A gap just over two seconds also discards the first four seconds.
+            };
+            for ms in [0, 1000, 2000, 3000, 4000, 4999] {
+                assert!(engine.pressure.observe(at(restart + ms), false));
+            }
+            assert!(!engine.pressure.observe(at(restart + 5000), false));
+
+            let recovered = now + restart + 5000;
+            let admitted = send(&mut engine, reserve("retry"), &[], recovered);
+            assert_eq!(admitted["result"]["bootId"], "boot");
+            assert_eq!(admitted["telemetry"]["reservedBytes"], 64);
+            let write = json!({"op":"create", "commandId":format!("write{cycle}"), "leaseVersion":1,
+                "objectId":"a", "generation":0, "uploadId":"u", "totalBytes":3, "offset":0,
+                "chunkOffset":0, "chunkSha256":format!("{:x}", Sha256::digest(b"a")), "uploadSha256":ABC});
+            let pending = send(&mut engine, write, b"a", recovered);
+            assert_eq!(pending["telemetry"]["stagedBytes"], 1);
+            engine.expire(now + 15_000);
+            let clean = engine.telemetry();
+            assert_eq!(clean.reserved_bytes, 0);
+            assert_eq!(clean.staged_bytes, 0);
+            assert_eq!(clean.contributable_bytes, 256);
+        }
+    }
+
+    #[test]
     fn idle_pressure_survives_a_good_poll_and_drains_on_the_original_deadline() {
         let mut engine = engine();
         engine.sample = unsafe_sample;
