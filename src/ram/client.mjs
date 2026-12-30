@@ -50,6 +50,8 @@ function checkReply(h, sentLength, reply) {
       }
       return;
     case 'release': return expectReply(r.released === true);
+    case 'bindCheckpoint':
+      return expectReply(r.bound === true && r.computeJobId === h.computeJobId && Object.keys(r).length === 2);
     case 'delete': return expectReply(r.deleted === true);
     case 'create':
     case 'put':
@@ -91,6 +93,9 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
     if (!isId(requestId)) fail('Invalid RAM request ID');
     if (bytes.length > MAX_CHUNK) fail('RAM chunk exceeds limit', 'TOO_LARGE', 413);
     const command = { ...header, requestId, jobId };
+    if (command.op === 'bindCheckpoint' && (bytes.length || !isId(command.computeJobId) ||
+        !isId(command.allocationId) || !isId(command.bootId) || !positive(command.leaseVersion) ||
+        Object.keys(command).length !== 7)) fail('Invalid RAM checkpoint binding');
     if (command.op === 'get') checkRange(command.offset, command.length, MAX_CHUNK);
     if (command.op === 'create' || command.op === 'put' || command.op === 'patch') {
       const needChunk = command.chunkSha256 === undefined;
@@ -166,6 +171,7 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
     reserve: args => single('reserve', args, ['bytes', 'ttlMs', 'workerId']),
     renew: args => single('renew', args, [...LEASE, 'ttlMs']),
     release: args => single('release', args, LEASE),
+    bindCheckpoint: args => single('bindCheckpoint', args, ['computeJobId', ...LEASE]),
     metadata: args => single('metadata', args, OBJECT),
     delete: args => single('delete', args, [...OBJECT, 'generation']),
     create: (args, bytes) => upload('create', args, bytes),
