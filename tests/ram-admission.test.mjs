@@ -42,23 +42,30 @@ function setup(t, options = {}) {
 function mixed({ db, id }) {
   const store = createRamStore(db);
   let seq = 0;
-  function report(room, overrides = {}, bootId = 'boot', now = NOW) {
-    const telemetry = {
+  function sample(room, overrides, now = NOW) {
+    return {
       platform: 'linux', arch: 'x86_64', sampledAt: now, reportSeq: ++seq,
       totalBytes: 8192 * MIB, availableBytes: 4096 * MIB, hostUsedBytes: 4096 * MIB,
-      pressurePct: 50, pressure: false, swapUsedBytes: null, hostHeadroomBytes: room,
+      pressurePct: 50, pressure: false, swapUsedBytes: null,
+      ...(room !== undefined && { hostHeadroomBytes: room }),
       capacityBytes: 512 * MIB, contributableBytes: 512 * MIB,
       reservedBytes: 0, usedBytes: 0, stagedBytes: 0, ...overrides,
     };
+  }
+  function report(room, overrides = {}, bootId = 'boot', now = NOW) {
+    const telemetry = sample(room, overrides, now);
     store.report(id, bootId, telemetry, now, true);
-    // Model the persisted signed snapshot, including optional fields on M4 stores.
-    db.prepare('UPDATE ram_providers SET telemetry=? WHERE worker_id=?').run(JSON.stringify(telemetry), id);
-    return telemetry;
+    // Simulate only optional fields omitted by M4 stores, leaving all other
+    // counters, order, boot and freshness to the actual report path.
+    for (const key of ['hostHeadroomBytes', 'runnerBytes', 'maxRamBytes']) {
+      if (telemetry[key] !== undefined) db.prepare(`UPDATE ram_providers SET telemetry=json_insert(telemetry, ?, ?)
+        WHERE worker_id=?`).run(`$.${key}`, telemetry[key], id);
+    }
   }
   const reserve = (bytes, requestId) => store.begin('principal', {
     op: 'reserve', workerId: id, requestId, jobId: 'objects', bytes, ttlMs: 20_000,
   }, requestId, 0, new Map(), NOW);
-  return { store, report, reserve };
+  return { store, report, reserve, sample };
 }
 
 test('validated byte requirements cannot create escrow, remote authority or a GPU escape hatch', t => {
@@ -145,17 +152,45 @@ test('the last byte cannot be leased twice in either order, including a rechecke
   assert.ok(reserve(512 * MIB, 'free').command);
 });
 
+test('mixed host cap covers runner growth plus pending promises even if a poll already reflects them', t => {
+  const fixture = setup(t);
+  const { report, reserve } = mixed(fixture);
+  const job = fixture.submit({ minRamBytes: 1 });
+  report(2048 * MIB);
+  reserve(128 * MIB, 'in-flight');
+  const observed = { reservedBytes: 128 * MIB, contributableBytes: 0, runnerBytes: 640 * MIB };
+  report(640 * MIB, { ...observed, maxRamBytes: 768 * MIB - 1 });
+  fixture.check(job, null);
+  report(640 * MIB, { ...observed, maxRamBytes: 768 * MIB });
+  fixture.check(job, 'cpu');
+});
+
+test('quorum does not wait for a pending replica that only a pressured worker could take', t => {
+  const fixture = setup(t);
+  const { db, submit } = fixture;
+  mixed(fixture).report(0, { pressure: true, contributableBytes: 0 });
+  const job = submit({}, { replicas: 3 });
+  for (let i = 0; i < 2; i++) {
+    const { id, token } = registerWorker(db, { ramMb: 2048 }, cfg, NOW);
+    const { task } = claimTask(db, id, token, cfg, NOW);
+    completeTask(db, id, token, task.id, runOp(job.spec), cfg, NOW);
+  }
+  const done = getJob(db, job.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.verifications[0].detail.verifiedReplicas, 2);
+  assert.equal(balance(db, job.escrowAcct), 0);
+});
+
 test('live, staged and used bytes count once; retries release their charge and settle exactly once', t => {
   const fixture = setup(t, { gpuModel: 'board', vramMb: 2048 });
   const { db, id, token, submit, check } = fixture;
-  const { store, report, reserve } = mixed(fixture);
+  const { store, report, reserve, sample } = mixed(fixture);
   report(1024 * MIB);
   const slot = reserve(512 * MIB, 'live');
   const { allocationId, bootId, workerId, bytes, expiresAt, leaseVersion, commandId } = slot.command;
   const counters = { reservedBytes: bytes, usedBytes: 200 * MIB, stagedBytes: 100 * MIB, contributableBytes: 0 };
-  const telemetry = report(512 * MIB, counters);
   store.complete(slot, { bootId, commandId, ok: true, result: { allocationId, bootId, workerId, bytes, expiresAt, leaseVersion },
-    telemetry: { ...telemetry, reportSeq: telemetry.reportSeq + 1 } }, 0, 'ok', NOW);
+    telemetry: sample(512 * MIB, counters) }, 0, 'ok', NOW);
   const quote = quoteJob(db, { category: 'compute', hardware: 'gpu', replicas: 1 }, NOW);
   const job = submit({ minRamMb: 512 }, { hardware: 'gpu' });
   assert.equal(job.pricing.total, quote.total);
