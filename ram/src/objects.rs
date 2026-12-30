@@ -6,6 +6,10 @@ const MAX_OBJECT: u64 = 67_108_864;
 const MAX_IDS: usize = 4096;
 const IDLE_MS: u64 = 30_000;
 
+fn metadata_limit(quota: u64) -> usize {
+    quota.min(MAX_IDS as u64) as usize
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Write<'a> {
     pub op: &'a str,
@@ -231,7 +235,7 @@ impl ObjectStore {
         Ok(())
     }
 
-    fn check_start(&self, plan: Plan) -> Result<(), &'static str> {
+    fn check_start(&self, plan: Plan, quota: u64) -> Result<(), &'static str> {
         let slot = self.slots.get(&plan.object_id);
         if slot.is_some_and(|s| s.upload_id.is_some()) {
             return Err("CONFLICT");
@@ -243,7 +247,7 @@ impl ObjectStore {
             if plan.generation != 0 {
                 return Err("STALE");
             }
-            if self.slots.len() >= MAX_IDS {
+            if self.slots.len() >= metadata_limit(quota) {
                 return Err("CAPACITY");
             }
         } else {
@@ -254,6 +258,31 @@ impl ObjectStore {
             if let Change::Patch(offset) = plan.change {
                 checked_end(offset, plan.total_bytes, object.data.len)?;
             }
+        }
+        Ok(())
+    }
+
+    fn check_upload_capacity(
+        &self,
+        plan: Plan,
+        chunk_offset: u64,
+        quota: u64,
+    ) -> Result<(), &'static str> {
+        let original_bytes = match plan.change {
+            Change::Create => 0,
+            Change::Put | Change::Patch(_) => self.current(&plan.object_id)?.data.len,
+        };
+        // A continuing upload already contributes chunk_offset to staged().
+        // Remove it so the preflight counts concurrent uploads once and this
+        // upload's complete target once. At offset zero, all staged bytes are
+        // concurrent bytes.
+        let concurrent_staged = self.staged.checked_sub(chunk_offset).ok_or("CONFLICT")?;
+        let required = original_bytes
+            .checked_add(concurrent_staged)
+            .and_then(|bytes| bytes.checked_add(plan.total_bytes))
+            .ok_or("CAPACITY")?;
+        if required > quota {
+            return Err("CAPACITY");
         }
         Ok(())
     }
@@ -292,8 +321,9 @@ impl ObjectStore {
             if !first {
                 return Err("CONFLICT");
             }
-            self.check_start(plan)?;
+            self.check_start(plan, quota)?;
         }
+        self.check_upload_capacity(plan, req.chunk_offset, quota)?;
 
         // Charge even the publishing chunk alongside all old and staged bytes.
         let generation = req.generation.checked_add(1).ok_or("CAPACITY")?;
