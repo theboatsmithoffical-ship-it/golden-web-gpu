@@ -98,6 +98,16 @@ wrote and read 1 MiB per pair. At five samples, p95 and p99 both select the maxi
 | Sequential | 1,908.83 | 2,139.87 | 2.048 |
 | Parallel | 1,109.65 | 1,227.79 | 3.523 |
 
+At `58f318b`, `node scripts/ram-loopback.mjs --demo-bytes 614400` exited 0 on
+Windows with the local debug engine and verified HTTPS using an ephemeral
+certificate. Worker `w_1b1763c90fd3` served 614,400 bytes (`verified: true`).
+Both SHA-256 digests matched [TESTING.md](TESTING.md): initial
+`956b26305d0d73e18ae0f2c3e41516b0dc5eefcb699183e4c54cbf118664ba39` and patched
+`34bd2284a61ee86dce8a1628f633276a81b6e61e01f3b64935885f8b44f037fb`.
+Before the demo and after release, capacity and contribution were each 33,554,432
+bytes, used, reserved and staged bytes were zero, and `pressure: false`.
+The worker retired with `active: false`.
+
 See the earlier [instrumented benchmark at `a8eb8f5`](BENCHMARKS.md) and
 [initial stress run at `0372866`](STRESS.md). These short single-host runs do
 not establish sustained performance or physical link bandwidth. The [two-host
