@@ -84,6 +84,13 @@ impl<T: Default> Leases<T> {
         }
     }
 
+    /// Whether a new lease has a slot, independent of byte headroom.
+    pub fn can_reserve(&self) -> bool {
+        self.active < self.max_allocations
+            && (self.entries.len() as u64)
+                < self.max_allocations.saturating_add(EXTRA_RETIRED_SLOTS)
+    }
+
     /// `contributable_bytes` is the remaining headroom after existing reservations.
     pub fn reserve(
         &mut self,
@@ -105,10 +112,7 @@ impl<T: Default> Leases<T> {
                 _ => "STALE",
             });
         }
-        if bytes > contributable_bytes
-            || self.active >= self.max_allocations
-            || self.entries.len() as u64 >= self.max_allocations.saturating_add(EXTRA_RETIRED_SLOTS)
-        {
+        if bytes > contributable_bytes || !self.can_reserve() {
             return Err("CAPACITY");
         }
         let reserved = self.reserved.checked_add(bytes).ok_or("CAPACITY")?;
