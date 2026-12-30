@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startRamEngine } from './engine.mjs';
 import { createRamTransport } from './transport.mjs';
 
+const MIB = 1024 ** 2;
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 const commands = new Set(['reserve', 'renew', 'release', 'create', 'put', 'patch', 'metadata', 'get', 'delete']);
 const transient = new Set([
@@ -15,8 +16,15 @@ const transient = new Set([
 export function createRamRelay({
   coordinator, workerId, privateKey, ca, bin, capacityBytes, minFreeBytes,
   maxPercent, maxAllocations, maxPressurePct, maxLifetimeMs,
+  only = false, runnerBytes = only ? 0 : 512 * MIB, maxRamBytes = 2048 * MIB,
 }) {
   if (!validId(workerId)) throw new Error('Invalid RAM worker ID');
+  if (!Number.isSafeInteger(maxRamBytes) || maxRamBytes <= 0 ||
+      !Number.isSafeInteger(capacityBytes) || capacityBytes <= 0 || capacityBytes > maxRamBytes ||
+      !Number.isSafeInteger(runnerBytes) || runnerBytes > maxRamBytes ||
+      (only ? runnerBytes !== 0 : runnerBytes < 64 * MIB)) {
+    throw new Error('Invalid RAM worker memory policy');
+  }
   const base = `/api/ram/v1/worker/${workerId}`;
   const bootId = randomUUID();
   const controller = new AbortController();
@@ -46,7 +54,8 @@ export function createRamRelay({
     // Sequence new samples per boot, including command redeliveries. Stamp the
     // outbound copy once so a transport retry preserves the exact result digest.
     if (reportSeq === Number.MAX_SAFE_INTEGER) throw new Error('RAM report sequence exhausted');
-    telemetry = { ...sample, reportSeq: ++reportSeq };
+    // The supervisor, not the engine or coordinator, owns both limits.
+    telemetry = { ...sample, runnerBytes, maxRamBytes, reportSeq: ++reportSeq };
     return { header: { ...reply.header, telemetry }, bytes: reply.bytes };
   }
 
