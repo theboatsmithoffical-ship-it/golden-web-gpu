@@ -28,7 +28,8 @@ function setup(t, maxRequesterBytes, maxJobBytes) {
   const begin = (header, principal = 'alice', bytes = 0) =>
     store.begin(principal, header, header.requestId, bytes, busy, now);
   const allocation = () => db.prepare('SELECT * FROM ram_allocations').get();
-  return { db, store, begin, busy, allocation };
+  const provider = () => db.prepare('SELECT * FROM ram_providers WHERE worker_id=?').get('worker');
+  return { db, store, begin, busy, allocation, provider };
 }
 
 function leaseFor(slot) {
@@ -138,11 +139,80 @@ test('placement uses fresh independent telemetry, honors a target and rechecks p
   assert.deepEqual(store.sweep(now + 25_000).sort(), ['second', 'worker']);
 });
 
+test('a missing or invalid report sequence cannot refresh or replace a boot', t => {
+  const { store, provider } = setup(t);
+  const before = provider();
+  for (const reportSeq of [undefined, null, false, '2', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const telemetry = sample(0, { reportSeq });
+    if (reportSeq === undefined) delete telemetry.reportSeq;
+    assert.throws(() => store.report('worker', 'boot', telemetry, now + 1), { code: 'INVALID' });
+    assert.throws(() => store.report('worker', 'new', telemetry, now + 1, true), { code: 'INVALID' });
+  }
+  assert.deepEqual(provider(), before);
+});
+
+test('hello and poll share a strict sequence even when samples share a millisecond', t => {
+  const { store, provider } = setup(t);
+  const hello = JSON.parse(provider().telemetry);
+  assert.ok(Number.isSafeInteger(hello.reportSeq));
+  const poll = sample(0, { reportSeq: hello.reportSeq + 2 });
+  assert.equal(store.report('worker', 'boot', poll, now + 1), false);
+  const accepted = provider();
+  assert.equal(JSON.parse(accepted.telemetry).reportSeq, poll.reportSeq);
+  assert.equal(accepted.last_seen, now + 1);
+  assert.equal(accepted.fresh_until, now + 25_000);
+
+  const next = { ...poll, reportSeq: poll.reportSeq + 1 };
+  for (const telemetry of [poll, { ...poll, reportSeq: poll.reportSeq - 1 }, { ...poll, sampledAt: now + 2 },
+    { ...next, sampledAt: now - 1 }, { ...next, sampledAt: now + 60_003 }]) {
+    for (const hello of [false, true]) {
+      assert.throws(() => store.report('worker', 'boot', telemetry, now + 2, hello), { code: 'STALE' });
+    }
+  }
+  assert.deepEqual(provider(), accepted);
+  assert.equal(store.report('worker', 'boot', next, now + 3, true), false);
+  assert.equal(JSON.parse(provider().telemetry).reportSeq, next.reportSeq);
+});
+
+test('a result must advance the poll sequence; an exact ACK retry never updates telemetry or usage', t => {
+  const { store, provider, begin, allocation } = setup(t);
+  const slot = begin(reserve);
+  const { bootId, commandId } = slot.command;
+  const poll = sample();
+  store.report('worker', bootId, poll, now + 1);
+  const pending = provider();
+  const result = leaseFor(slot);
+  const reply = telemetry => store.complete(slot, { bootId, commandId, ok: true, result, telemetry },
+    0, 'digest', now + 2);
+  assert.throws(() => reply(sample(80, { reportSeq: 0 })), { code: 'INVALID' });
+  for (const reportSeq of [poll.reportSeq - 1, poll.reportSeq]) {
+    assert.throws(() => reply(sample(80, { reportSeq })), { code: 'STALE' });
+  }
+  assert.deepEqual(provider(), pending);
+  assert.equal(begin(reserve).waiting, commandId);
+  assert.equal(allocation(), undefined);
+
+  const telemetry = sample(80);
+  assert.deepEqual(reply(telemetry), { ok: true, result });
+  const confirmed = provider();
+  assert.equal(JSON.parse(confirmed.telemetry).reportSeq, telemetry.reportSeq);
+  assert.throws(() => store.report('worker', bootId, telemetry, now + 3), { code: 'STALE' });
+  const ack = (digest, time) => store.acknowledged('worker', bootId, commandId, digest, time);
+  assert.equal(ack('digest', now + 1000), true);
+  assert.equal(ack('different', now + 1000), false);
+  assert.deepEqual(provider(), confirmed);
+  assert.equal(allocation().operations, 1);
+  assert.throws(() => ack('digest', confirmed.fresh_until), { code: 'STALE' });
+});
+
 test('a replacement boot and coordinator restart both fence pending and confirmed work', t => {
-  const { db, store, begin, allocation } = setup(t);
+  const { db, store, begin, allocation, provider } = setup(t);
   const slot = begin(reserve);
   complete(store, slot, leaseFor(slot));
-  store.report('worker', 'new', sample(), now, true);
+  const reset = sample(0, { reportSeq: 1 });
+  assert.equal(store.report('worker', 'new', reset, now, true), true);
+  assert.equal(JSON.parse(provider().telemetry).reportSeq, 1);
+  assert.throws(() => store.report('worker', 'new', reset, now + 1, true), { code: 'STALE' });
   assert.equal(allocation().status, 'lost');
   assert.throws(() => store.report('worker', 'boot', sample(), now, true), { code: 'STALE' });
   const next = { ...reserve, requestId: 'next' };
