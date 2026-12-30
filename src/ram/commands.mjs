@@ -96,12 +96,18 @@ export function validateTelemetry(t) {
     if (!Object.hasOwn(t, key) || !uint(t[key])) invalid(`Invalid ${key}`);
   }
   if (!Object.hasOwn(t, 'pressure') || typeof t.pressure !== 'boolean') invalid('Invalid pressure');
-  if (t.reservedBytes > t.capacityBytes || t.usedBytes > t.reservedBytes - t.stagedBytes ||
-      t.contributableBytes > t.capacityBytes - t.reservedBytes || (t.pressure && t.contributableBytes !== 0)) {
-    invalid('Inconsistent RAM accounting');
-  }
   for (const [key, check] of Object.entries(hostFields)) {
     if (!Object.hasOwn(t, key) || !check(t[key])) invalid(`Invalid ${key}`);
+  }
+  if (t.capacityBytes > t.totalBytes || t.availableBytes > t.totalBytes ||
+      t.hostUsedBytes !== t.totalBytes - t.availableBytes) {
+    invalid('Inconsistent host memory counters');
+  }
+  // A failed probe can drop capacity below live reservations until cleanup.
+  // Outside pressure a negative remainder rejects even a zero contribution.
+  const remaining = t.pressure ? 0 : Math.min(t.capacityBytes - t.reservedBytes, t.availableBytes);
+  if (t.usedBytes > t.reservedBytes - t.stagedBytes || t.contributableBytes > remaining) {
+    invalid('Inconsistent RAM accounting');
   }
   return t;
 }
