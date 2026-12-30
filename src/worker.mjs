@@ -10,7 +10,7 @@ import { detectGpus, primaryGpu } from './gpu.mjs';
 import { createHostControls, runSandboxed } from './sandbox.mjs';
 import { redactString } from './redact.mjs';
 import { checkRamCredentials, readRamOptions } from './ram/provider.mjs';
-import { checkpointWorkerFetch, openCheckpointWorker } from './ram/checkpoint-worker.mjs';
+import { checkpointDeadlines, checkpointWorkerFetch, openCheckpointWorker, reportCheckpointResult } from './ram/checkpoint-worker.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'job-runner.mjs');
@@ -79,7 +79,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
   const hostControls = createHostControls({ maxCpuPct: 50, maxConcurrent: 1 });
   const state = { tasksDone: 0, tasksFailed: 0, earningsMicro: 0, lastError: null, running: false };
 
-  async function api(method, urlPath, body) {
+  async function api(method, urlPath, body, requestTimeout) {
     const rawBody = body === undefined ? '' : JSON.stringify(body);
     const headers = { 'content-type': 'application/json', 'x-gw-worker': workerId };
     if (!signedOnly) headers.authorization = `Bearer ${token}`;
@@ -97,6 +97,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
       method,
       headers,
       body: body === undefined ? undefined : rawBody,
+      ...(requestTimeout && { timeoutMs: requestTimeout }),
     });
     const text = await res.text();
     let json = null;
@@ -122,6 +123,19 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
 
   async function beat() {
     await api('POST', `/api/workers/${workerId}/heartbeat`, {});
+  }
+
+  async function setStatus(status) {
+    const updated = await api('POST', `/api/workers/${workerId}/status`, { status });
+    if (!updated?.ok || updated.status !== status) throw new Error('Worker status not accepted');
+  }
+
+  function computeAllowed() {
+    if (!hostControls.canAcceptWork()) return false;
+    if (!ramCheckpoints || ram) return true;
+    const limits = hostControls.getLimits();
+    return limits.maxConcurrent >= 1 && limits.maxCpuPct > 0 && limits.maxBandwidthKbps > 0 &&
+      limits.maxRamMb >= Math.max(64, memoryMb);
   }
 
   // Withdrawal destroys the boot and its objects. Resume only resumes compute;
@@ -156,9 +170,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     enforceRamPolicy();
     // Registration creates an online compute worker. Withdraw that slot
     // before hello in RAM-only mode, including when reusing an identity.
-    const status = ram.only ? 'paused' : 'online';
-    const updated = await api('POST', `/api/workers/${workerId}/status`, { status });
-    if (!updated?.ok || updated.status !== status) throw new Error('Worker status not accepted');
+    await setStatus(ram.only ? 'paused' : 'online');
     if (withdrawal) return;
     const createRelay = ram.createRelay ?? (await import('./ram/relay.mjs')).createRamRelay;
     enforceRamPolicy();
@@ -191,8 +203,15 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         await startProvider();
         if (ram.only || stopping) return state;
       }
-      while (!stopping && state.tasksDone + state.tasksFailed < maxTasks) {
-        if (!hostControls.canAcceptWork()) { await sleep(pollMs); continue; }
+      // A heartbeat alone cannot reactivate credentials left stopped by Ctrl+C.
+      let restoreOnline = checkpoints && !ram;
+      while (!stopping && state.tasksDone + state.tasksFailed + (state.tasksUnconfirmed ?? 0) < maxTasks) {
+        if (!computeAllowed()) { await sleep(pollMs); continue; }
+        if (restoreOnline) {
+          await setStatus('online');
+          restoreOnline = false;
+          continue; // Recheck local controls after the round trip.
+        }
         await maybeRotateToken();
         const now = Date.now();
         if (now - lastBeat >= heartbeatMs) {
@@ -205,7 +224,9 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
           }
         }
         if (stopping) break;
+        if (checkpoints && !computeAllowed()) continue;
         let assignment = null;
+        const claimStarted = checkpoints && performance.now();
         try {
           const claim = checkpoints ? { ramCheckpoints: true } : {};
           assignment = (await api('POST', `/api/workers/${workerId}/claim`, claim))?.assignment || null;
@@ -219,7 +240,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         const taskId = assignment.task.id;
         const checkpoint = checkpoints && assignment.task.ramCheckpoint === true;
         const attempt = assignment.task.attempt;
-        if (checkpoint && (typeof taskId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(taskId) ||
+        const deadlines = checkpoint && checkpointDeadlines(claimStarted, assignment.leaseSeconds, timeoutMs);
+        if (checkpoint && (!deadlines || typeof taskId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(taskId) ||
             !Number.isSafeInteger(attempt) || attempt < 1)) {
           // Never turn a malformed checkpoint lease into an unfenced report.
           state.tasksFailed++;
@@ -227,20 +249,33 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
           log(state.lastError);
           continue;
         }
+        let reporting = false;
         try {
-          const ordinary = () => executeAssignment(assignment, { memoryMb, timeoutMs, env });
-          const out = checkpoint ? await checkpoints.execute(assignment, ordinary) : await ordinary();
+          const ordinary = (budget = timeoutMs) => executeAssignment(assignment, { memoryMb, timeoutMs: budget, env });
+          const out = checkpoint ? await checkpoints.execute(assignment, ordinary, deadlines.computeBy) : await ordinary();
           const payload = checkpoint ? { result: out.result, hash: out.hash, attempt } : out;
-          const res = await api('POST', `/api/workers/${workerId}/tasks/${taskId}/result`, payload);
+          const send = ms => api('POST', `/api/workers/${workerId}/tasks/${taskId}/result`, payload, ms);
+          reporting = true;
+          const res = checkpoint ? await reportCheckpointResult(deadlines.reportBy, send) : await send();
           if (res?.accepted) { state.tasksDone++; state.earningsMicro += 0; }
           else state.tasksFailed++;
           log(`task ${taskId}: ${res?.accepted ? 'accepted' : 'rejected: ' + res?.reason}`);
         } catch (err) {
-          state.tasksFailed++;
           state.lastError = String(err.message || err);
+          if (checkpoint && reporting) {
+            // The server may already have settled. Never contradict a result with /fail.
+            if (err.status >= 400 && err.status < 500 && err.status !== 408) state.tasksFailed++;
+            else state.tasksUnconfirmed = (state.tasksUnconfirmed ?? 0) + 1;
+            log(`task ${taskId} result not confirmed: ${state.lastError}`);
+            continue;
+          }
+          state.tasksFailed++;
           const failure = { reason: state.lastError };
           if (checkpoint) failure.attempt = attempt;
-          try { await api('POST', `/api/workers/${workerId}/tasks/${taskId}/fail`, failure); } catch { /* lease will expire */ }
+          const left = checkpoint ? Math.floor(deadlines.reportBy - performance.now()) : undefined;
+          if (!checkpoint || left > 0) {
+            try { await api('POST', `/api/workers/${workerId}/tasks/${taskId}/fail`, failure, left); } catch { /* lease will expire */ }
+          }
           log(`task ${taskId} failed: ${state.lastError}`);
         }
       }
@@ -420,7 +455,8 @@ async function cli() {
   console.log(`Worker ${creds.workerId} connected to ${coordinator}. Press Ctrl+C to stop.`);
   const final = await worker.start();
   if (shutdownPromise) await shutdownPromise;
-  console.log(`Worker stopped. Done: ${final.tasksDone}, failed: ${final.tasksFailed}`);
+  console.log(`Worker stopped. Done: ${final.tasksDone}, failed: ${final.tasksFailed}` +
+    (final.tasksUnconfirmed ? `, unconfirmed: ${final.tasksUnconfirmed}` : ''));
   process.exit(0);
 }
 
