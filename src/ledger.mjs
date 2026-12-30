@@ -64,30 +64,85 @@ export function checkInvariant(db) {
   };
 }
 
+// Idempotency key helpers. A key is stored in the same SQLite transaction as the
+// ledger entries it protects, so an interrupted transaction rolls back both.
+export function getIdempotencyKey(db, key) {
+  return db.prepare('SELECT * FROM idempotency_keys WHERE key = ?').get(key) || null;
+}
+
+export function beginIdempotencyKey(db, key, scope, now = Date.now()) {
+  const existing = getIdempotencyKey(db, key);
+  if (existing) return existing;
+  db.prepare(
+    'INSERT INTO idempotency_keys(key, scope, status, created_at, updated_at) VALUES (?,?,?,?,?)'
+  ).run(key, scope, 'pending', now, now);
+  return null;
+}
+
+export function completeIdempotencyKey(db, key, result, now = Date.now()) {
+  db.prepare('UPDATE idempotency_keys SET status = ?, result = ?, updated_at = ? WHERE key = ?')
+    .run('applied', JSON.stringify(result ?? null), now, key);
+}
+
 // Add one ledger entry. Must be called inside withTx by callers that post several legs.
-export function postEntry(db, { txId = randomUUID(), from, to, amount, kind, memo = null, now = Date.now() }) {
+// When idempotencyKey is set, a duplicate post returns the original tx id and writes no row.
+export function postEntry(db, { txId = randomUUID(), from, to, amount, kind, memo = null, idempotencyKey = null, now = Date.now() }) {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error(`Ledger amount must be a positive integer number of micro-credits, got ${amount}`);
   }
   if (from === to) throw new Error('Ledger transfer to the same account is not allowed');
+  if (idempotencyKey) {
+    const prior = db.prepare('SELECT tx_id FROM ledger_entries WHERE idem_key = ?').get(idempotencyKey);
+    if (prior) return prior.tx_id;
+  }
   ensureAccount(db, from, from === TREASURY ? 'treasury' : 'user');
   ensureAccount(db, to, to === TREASURY ? 'treasury' : 'user');
   db.prepare(
-    'INSERT INTO ledger_entries(tx_id, from_acct, to_acct, amount, kind, memo, created_at) VALUES (?,?,?,?,?,?,?)'
-  ).run(txId, from, to, amount, kind, memo, now);
+    'INSERT INTO ledger_entries(tx_id, from_acct, to_acct, amount, kind, memo, idem_key, created_at) VALUES (?,?,?,?,?,?,?,?)'
+  ).run(txId, from, to, amount, kind, memo, idempotencyKey, now);
   return txId;
 }
 
 // Single transfer with a balance check (treasury may overdraw as issuer).
-export function transfer(db, { from, to, amount, kind, memo = null, now = Date.now() }) {
+export function transfer(db, { from, to, amount, kind, memo = null, idempotencyKey = null, now = Date.now() }) {
   return withTx(db, () => {
+    if (idempotencyKey) {
+      const prior = db.prepare('SELECT tx_id FROM ledger_entries WHERE idem_key = ?').get(idempotencyKey);
+      if (prior) return prior.tx_id;
+    }
     if (from !== TREASURY && balance(db, from) < amount) {
       const err = new Error(`Insufficient credits: need ${formatCredits(amount)}, have ${formatCredits(balance(db, from))}`);
       err.code = 'INSUFFICIENT_FUNDS';
       throw err;
     }
-    return postEntry(db, { from, to, amount, kind, memo, now });
+    return postEntry(db, { from, to, amount, kind, memo, idempotencyKey, now });
   });
+}
+
+// Ledger reconciliation: verify the invariant, look for duplicate idempotency keys
+// and suspicious duplicate payments (same from, to, amount, kind, memo).
+export function reconcileLedger(db) {
+  const invariant = checkInvariant(db);
+  const dupKeys = db.prepare(
+    `SELECT idem_key, COUNT(*) AS c FROM ledger_entries
+     WHERE idem_key IS NOT NULL GROUP BY idem_key HAVING COUNT(*) > 1`
+  ).all();
+  const dupPayments = db.prepare(
+    `SELECT from_acct, to_acct, amount, kind, memo, COUNT(*) AS c, MIN(tx_id) AS first_tx
+     FROM ledger_entries
+     WHERE kind IN ('worker_reward','network_fee','job_refund')
+     GROUP BY from_acct, to_acct, amount, kind, memo
+     HAVING COUNT(*) > 1`
+  ).all().map((r) => ({ ...r, c: Number(r.c) }));
+  const negative = db.prepare('SELECT COUNT(*) AS c FROM ledger_entries WHERE amount <= 0').get().c;
+  return {
+    ok: invariant.balanced && Number(negative) === 0 && dupKeys.length === 0 && dupPayments.length === 0,
+    balanced: invariant.balanced,
+    entries: invariant.entries,
+    duplicateKeys: dupKeys,
+    duplicatePayments: dupPayments,
+    invalidAmounts: Number(negative),
+  };
 }
 
 export const ALLOWANCE = {

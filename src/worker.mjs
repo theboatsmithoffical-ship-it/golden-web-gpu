@@ -4,10 +4,11 @@ import os from 'node:os';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, sign as signPayload } from 'node:crypto';
+import { createHash, randomUUID, sign as signPayload } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { detectGpus, primaryGpu } from './gpu.mjs';
 import { createHostControls, runSandboxed } from './sandbox.mjs';
+import { redactString } from './redact.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'job-runner.mjs');
@@ -37,7 +38,7 @@ export async function registerWorkerAt(coordinator, info, fetchImpl = fetch) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(info),
   });
-  if (!res.ok) throw new Error(`Registration failed (${res.status}): ${await res.text()}`);
+  if (!res.ok) throw new Error(`Registration failed (${res.status}): ${redactString(await res.text())}`);
   return res.json();
 }
 
@@ -67,10 +68,12 @@ export function createWorker({ coordinator, workerId, token, privateKey = null, 
     const headers = { 'content-type': 'application/json', 'x-gw-worker': workerId, authorization: `Bearer ${token}` };
     if (privateKey) {
       const ts = String(Date.now());
+      const nonce = randomUUID();
       const pathOnly = urlPath.split('?')[0];
       const bodyHash = createHash('sha256').update(rawBody).digest('hex');
-      const message = `${method.toUpperCase()}\n${pathOnly}\n${ts}\n${bodyHash}`;
+      const message = `${method.toUpperCase()}\n${pathOnly}\n${ts}\n${nonce}\n${bodyHash}`;
       headers['x-gw-ts'] = ts;
+      headers['x-gw-nonce'] = nonce;
       headers['x-gw-sig'] = signPayload(null, Buffer.from(message), privateKey).toString('base64');
     }
     const res = await fetchImpl(`${base}${urlPath}`, {
@@ -81,7 +84,7 @@ export function createWorker({ coordinator, workerId, token, privateKey = null, 
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { /* not json */ }
-    if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(redactString(json?.error || `HTTP ${res.status}`));
     return json;
   }
 
@@ -178,7 +181,7 @@ async function cli() {
       const matches = raw.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
       const certs = matches.length ? matches : [raw];
       tls.setDefaultCACertificates([...tls.rootCertificates, ...certs]);
-    } catch (e) { console.error('Failed to load CA file:', e.message); process.exit(1); }
+    } catch (e) { console.error('Failed to load CA file:', redactString(e.message)); process.exit(1); }
   }
   if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   const coordinator = opt('coordinator', process.env.GW_COORDINATOR || 'http://127.0.0.1:3000');
@@ -216,7 +219,7 @@ async function cli() {
     maxTasks: flag('forever') ? Infinity : Number(opt('max-tasks', 0)) || Infinity,
     memoryMb: Number(opt('memory-mb', 512)),
     timeoutMs: Number(opt('timeout-ms', 60000)),
-    log: (m) => console.log(`[worker ${creds.workerId.slice(0, 10)}] ${m}`),
+    log: (m) => console.log(`[worker ${creds.workerId.slice(0, 10)}] ${redactString(String(m))}`),
   });
   worker.setLimits({
     maxCpuPct: Number(opt('cpu-pct', 50)),
@@ -242,5 +245,5 @@ async function cli() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  cli().catch((err) => { console.error('Worker error:', err.message || err); process.exit(1); });
+  cli().catch((err) => { console.error('Worker error:', redactString(String(err.message || err))); process.exit(1); });
 }

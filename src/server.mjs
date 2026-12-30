@@ -12,13 +12,14 @@ import { openDb } from './db.mjs';
 import { ensureAccount, balance, claimAllowance, history, TREASURY, toCredits, ALLOWANCE } from './ledger.mjs';
 import {
   registerWorker, heartbeat, setWorkerStatus, listWorkers, demandSnapshot, quoteJob, submitJob,
-  getJob, listJobs, claimTask, completeTask, failTask, sweep, cancelJob, marketplace,
+  getJob, listJobs, claimTask, completeTask, failTask, recoverSettlements, cancelJob, marketplace,
   verifyWorkerRequest,
 } from './network.mjs';
 import { chat, status as modelStatus, MODES } from './models.mjs';
 import { buildAnalytics } from './analytics.mjs';
 import { AGENTS, startRun, decideStep, getRun, listRuns } from './agents.mjs';
 import { createMcpStdioToolAdapter, createCompositeToolAdapter } from './adapters/tools.mjs';
+import { redactError, redactString } from './redact.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(HERE, '..', 'web');
@@ -78,7 +79,7 @@ function buildMcp(env) {
       raw = JSON.parse(env.GW_MCP_SERVERS);
       if (!Array.isArray(raw)) throw new Error('must be a JSON array');
     } catch (e) {
-      console.error('[mcp] GW_MCP_SERVERS is not valid JSON:', e.message);
+      console.error('[mcp] GW_MCP_SERVERS is not valid JSON:', redactString(e.message));
       raw = [];
     }
   }
@@ -124,6 +125,17 @@ export function createServer({ db, cfg, env = process.env }) {
   });
 
   const userOf = (req) => String(req.headers['x-gw-user'] || cfg.defaultUser).slice(0, 64);
+
+  // Signed requests require all signature headers. No signature headers means legacy token auth.
+  // Partial signature headers are rejected instead of silently falling back to the token.
+  function workerAuth(req, workerId, method, path, raw) {
+    const sig = req.headers['x-gw-sig'];
+    const ts = req.headers['x-gw-ts'];
+    const nonce = req.headers['x-gw-nonce'];
+    const token = bearer(req);
+    if (!sig && !ts && !nonce) return { token, opts: {} };
+    return { token, opts: { worker: verifyWorkerRequest(db, workerId, method, path, ts, nonce, raw, sig) } };
+  }
 
   function dashboard(user) {
     const bal = balance(db, user);
@@ -237,16 +249,8 @@ export function createServer({ db, cfg, env = process.env }) {
       const raw = await readRaw(req);
       const body = parseJson(raw);
       // Migration: accept a valid Ed25519 signature when present, else fall back to the worker token.
-      const sig = req.headers['x-gw-sig'];
-      const ts = req.headers['x-gw-ts'];
-      let token = bearer(req);
-      let opts = {};
       try {
-        if (sig && ts) {
-          verifyWorkerRequest(db, workerId, m, p, ts, raw, sig);
-          opts = { signed: true };
-          token = '';
-        }
+        const { token, opts } = workerAuth(req, workerId, m, p, raw);
         if (action === 'heartbeat') return send(res, 200, heartbeat(db, workerId, token, cfg, Date.now(), opts));
         if (action === 'status') return send(res, 200, setWorkerStatus(db, workerId, token, cfg, body.status, Date.now(), opts));
         if (action === 'claim') return send(res, 200, { assignment: claimTask(db, workerId, token, cfg, Date.now(), opts) });
@@ -259,16 +263,8 @@ export function createServer({ db, cfg, env = process.env }) {
       const [, workerId, taskId, action] = tMatch;
       const raw = await readRaw(req);
       const body = parseJson(raw);
-      const sig = req.headers['x-gw-sig'];
-      const ts = req.headers['x-gw-ts'];
-      let token = bearer(req);
-      let opts = {};
       try {
-        if (sig && ts) {
-          verifyWorkerRequest(db, workerId, m, p, ts, raw, sig);
-          opts = { signed: true };
-          token = '';
-        }
+        const { token, opts } = workerAuth(req, workerId, m, p, raw);
         if (action === 'result') return send(res, 200, completeTask(db, workerId, token, taskId, body, cfg, Date.now(), opts));
         return send(res, 200, failTask(db, workerId, token, taskId, body.reason, cfg, Date.now(), opts));
       } catch (e) {
@@ -413,8 +409,8 @@ export function createServer({ db, cfg, env = process.env }) {
       await route(req, res);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
-      if (status >= 500) console.error('[server]', err);
-      if (!res.headersSent) send(res, status, { error: err.message || 'Server error', code: err.code || 'ERROR' });
+      if (status >= 500) console.error('[server]', redactError(err));
+      if (!res.headersSent) send(res, status, { error: redactString(String(err.message || 'Server error')), code: err.code || 'ERROR' });
       else res.end();
     }
   };
@@ -423,7 +419,7 @@ export function createServer({ db, cfg, env = process.env }) {
     : http.createServer(requestHandler);
 
   const timer = setInterval(() => {
-    try { sweep(db, Date.now(), cfg); } catch (e) { console.error('[sweep]', e.message); }
+    try { recoverSettlements(db, Date.now(), cfg); } catch (e) { console.error('[sweep]', redactString(e.message)); }
   }, cfg.sweepMs);
   timer.unref?.();
   server.on('close', () => {

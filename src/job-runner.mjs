@@ -2,6 +2,7 @@
 // (or a local Ollama chat for inference jobs), and writes JSON to stdout.
 // It runs as a child process with a memory cap and a hard timeout.
 import { runOp, resultHash } from './jobs.mjs';
+import { redactString } from './redact.mjs';
 
 async function readStdin() {
   let data = '';
@@ -47,6 +48,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(String(err?.message || err));
+  process.stderr.write(redactString(String(err?.message || err)));
   process.exit(1);
 });

@@ -2,7 +2,10 @@
 // lease handling, verification and settlement.
 import { randomUUID, randomBytes, createHash, timingSafeEqual, generateKeyPairSync, verify as verifySignature } from 'node:crypto';
 import { withTx } from './db.mjs';
-import { ensureAccount, balance, postEntry, TREASURY, formatCredits } from './ledger.mjs';
+import {
+  ensureAccount, balance, postEntry, TREASURY, formatCredits,
+  getIdempotencyKey, beginIdempotencyKey, completeIdempotencyKey, reconcileLedger,
+} from './ledger.mjs';
 import { CATEGORY_BASE, quote, demandFromRatio, HARDWARE_FACTOR, PRIORITY_FACTOR, REWARD_POOL_SHARE, rewardShares } from './pricing.mjs';
 import { runOp, resultHash } from './jobs.mjs';
 
@@ -65,35 +68,38 @@ export function registerWorker(db, input, cfg, now = Date.now(), owner = null) {
 }
 
 // Canonical string a worker signs for each request.
-export function workerSignatureMessage(method, path, timestamp, body) {
+export function workerSignatureMessage(method, path, timestamp, nonce, body) {
   const bodyHash = createHash('sha256').update(body ?? '').digest('hex');
-  return `${String(method || '').toUpperCase()}\n${path}\n${timestamp}\n${bodyHash}`;
+  return `${String(method || '').toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${bodyHash}`;
 }
 
-// Verify a signed worker request against the stored public key. Returns the worker row or throws.
-export function verifyWorkerRequest(db, workerId, method, path, timestamp, body, signature, maxSkewMs = 5 * 60 * 1000, now = Date.now()) {
-  if (!workerId || !timestamp || !signature) throw bad('Missing worker signature headers', 'UNAUTHORIZED');
+// Verify a signed worker request and consume its nonce so it cannot be replayed.
+export function verifyWorkerRequest(db, workerId, method, path, timestamp, nonce, body, signature, maxSkewMs = 5 * 60 * 1000, now = Date.now()) {
+  if (!workerId || !timestamp || !nonce || !signature) throw bad('Missing worker signature headers', 'UNAUTHORIZED');
   const ts = Number(timestamp);
   if (!Number.isFinite(ts) || Math.abs(now - ts) > maxSkewMs) throw bad('Worker signature is expired or invalid', 'UNAUTHORIZED');
   const row = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId);
   if (!row) throw bad('Unknown worker', 'UNAUTHORIZED');
   if (!row.public_key) throw bad('Worker has no registered public key', 'UNAUTHORIZED');
-  const message = workerSignatureMessage(method, path, timestamp, body);
+  const message = workerSignatureMessage(method, path, timestamp, nonce, body);
   let ok = false;
   try {
     ok = verifySignature(null, Buffer.from(message), row.public_key, Buffer.from(String(signature), 'base64'));
   } catch { ok = false; }
   if (!ok) throw bad('Invalid worker signature', 'UNAUTHORIZED');
+  // Only store the nonce after the signature is valid, so bad requests cannot fill the table.
+  db.prepare('DELETE FROM worker_nonces WHERE expires_at < ?').run(now);
+  const inserted = db.prepare(
+    'INSERT OR IGNORE INTO worker_nonces(worker_id, nonce, expires_at, created_at) VALUES (?,?,?,?)'
+  ).run(workerId, String(nonce), ts + maxSkewMs, now);
+  if (Number(inserted.changes) === 0) throw bad('Replayed worker request', 'UNAUTHORIZED');
   return row;
 }
 
 export function authWorker(db, workerId, token, cfg, opts = {}) {
-  if (opts.signed) {
-    // Signature was already verified by the caller (verifyWorkerRequest).
-    const row = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId);
-    if (!row) throw bad('Unknown worker', 'UNAUTHORIZED');
-    return row;
-  }
+  // A verified signed request passes its worker row here.
+  if (opts.worker) return opts.worker;
+  if (cfg?.requireSignedWorkers) throw bad('Signed worker requests are required', 'UNAUTHORIZED');
   if (!workerId || !token) throw bad('Missing worker credentials', 'UNAUTHORIZED');
   const row = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId);
   if (!row) throw bad('Unknown worker', 'UNAUTHORIZED');
@@ -461,7 +467,8 @@ function praiseWorker(db, workerId) {
 
 // Spawn a replacement/tie-break replica for a unit when quorum is missing.
 function spawnReplica(db, job, unit, now, tiebreak) {
-  const inputHash = job.spec_hash || createHash('sha256').update(job.spec).digest('hex');
+  const unitHash = db.prepare('SELECT input_hash FROM tasks WHERE job_id = ? AND unit = ? AND input_hash IS NOT NULL LIMIT 1').get(job.id, unit)?.input_hash;
+  const inputHash = unitHash || job.spec_hash || createHash('sha256').update(job.spec).digest('hex');
   db.prepare(
     `INSERT INTO tasks(id, job_id, unit, replica, tiebreak, category, status, input, input_hash, reward, created_at)
      SELECT ?, ?, ?, COALESCE(MAX(replica) + 1, 0), ?, ?, 'pending', ?, ?, ?, ?
@@ -499,9 +506,15 @@ function evaluateUnit(db, job, unit, cfg, now) {
   const escrow = job.escrow_acct;
   const txId = 'tx_' + randomUUID();
 
+  const settleKey = `settle:${job.id}:${unit}`;
   const settleUnit = (outcome, canonicalHash, winners, detail) => {
-    db.prepare('INSERT INTO verifications(job_id, unit, outcome, canonical_hash, detail, created_at) VALUES (?,?,?,?,?,?)')
+    // Effectively-once guard: the verification row and idempotency key are written in the
+    // same transaction as the ledger entries. A repeat call returns without paying again.
+    if (getIdempotencyKey(db, settleKey)) return;
+    beginIdempotencyKey(db, settleKey, `job:${job.id}`, now);
+    db.prepare('INSERT OR IGNORE INTO verifications(job_id, unit, outcome, canonical_hash, detail, created_at) VALUES (?,?,?,?,?,?)')
       .run(job.id, unit, outcome, canonicalHash, JSON.stringify(detail), now);
+    const leg = (part) => `${settleKey}:${part}`;
     if (outcome === 'verified' || outcome === 'single_verified') {
       // The 85% reward pool is fixed for this unit. Every verified replica receives an equal
       // share; one-micro-credit rounding remainders go to the first verified replicas in task order.
@@ -511,24 +524,21 @@ function evaluateUnit(db, job, unit, cfg, now) {
         const acct = `worker:${w.worker_id}`;
         ensureAccount(db, acct, 'worker');
         if (shares[i] > 0) {
-          postEntry(db, { txId, from: escrow, to: acct, amount: shares[i], kind: 'worker_reward', memo: `Unit ${unit} of ${job.id}`, now });
+          postEntry(db, { txId, from: escrow, to: acct, amount: shares[i], kind: 'worker_reward', memo: `Unit ${unit} of ${job.id}`, idempotencyKey: leg(`reward:${w.worker_id}`), now });
         }
         praiseWorker(db, w.worker_id);
       });
       if (job.fee_per_unit > 0) {
-        postEntry(db, { txId, from: escrow, to: TREASURY, amount: job.fee_per_unit, kind: 'network_fee', memo: `Network allocation ${job.id}#${unit}`, now });
+        postEntry(db, { txId, from: escrow, to: TREASURY, amount: job.fee_per_unit, kind: 'network_fee', memo: `Network allocation ${job.id}#${unit}`, idempotencyKey: leg('fee'), now });
       }
       // Surplus pending/leased replicas are no longer needed after this unit is verified.
       db.prepare(
         `UPDATE tasks SET status = 'cancelled', error = ?, completed_at = ? WHERE job_id = ? AND unit = ? AND status IN ('pending','leased')`
       ).run('Not needed after unit settled', now, job.id, unit);
-    } else if (outcome === 'failed') {
-      postEntry(db, { txId, from: escrow, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Refund unit ${unit} of ${job.id}`, now });
+    } else if (outcome === 'failed' || outcome === 'disputed') {
+      postEntry(db, { txId, from: escrow, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Refund ${outcome} unit ${unit} of ${job.id}`, idempotencyKey: leg('refund'), now });
     }
-    // 'disputed' never pays: it refunds.
-    if (outcome === 'disputed') {
-      postEntry(db, { txId, from: escrow, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Refund disputed unit ${unit} of ${job.id}`, now });
-    }
+    completeIdempotencyKey(db, settleKey, { outcome, canonicalHash, winners: winners.map((w) => w.worker_id) }, now);
     finalizeJob(db, job.id, cfg, now);
   };
 
@@ -617,6 +627,9 @@ function finalizeJob(db, jobId, cfg, now) {
 
 // Expire stale leases and resolve units that became decidable.
 export function sweep(db, now = Date.now(), cfg = { leaseSeconds: 45, maxAttempts: 3 }) {
+  // An interrupted settlement rolls back its transaction and cannot leave posted ledger rows.
+  // Drop any leftover pending marker so the unit can be settled again safely.
+  db.prepare(`DELETE FROM idempotency_keys WHERE status = 'pending'`).run();
   const expired = db.prepare(`SELECT * FROM tasks WHERE status = 'leased' AND lease_expires IS NOT NULL AND lease_expires < ?`).all(now);
   if (expired.length > 0) {
     withTx(db, () => {
@@ -646,6 +659,46 @@ export function sweep(db, now = Date.now(), cfg = { leaseSeconds: 45, maxAttempt
   }
 }
 
+// Reconcile job escrow against ledger and settlement records.
+export function reconcileSettlements(db) {
+  const ledger = reconcileLedger(db);
+  const escrowIssues = [];
+  const jobs = db.prepare('SELECT * FROM jobs').all();
+  for (const job of jobs) {
+    const resolved = Number(db.prepare('SELECT COUNT(*) AS c FROM verifications WHERE job_id = ?').get(job.id).c);
+    const expected = job.quoted_cost - resolved * job.cost_per_unit;
+    const actual = balance(db, job.escrow_acct);
+    if (actual !== expected) {
+      escrowIssues.push({ jobId: job.id, expected, actual, resolved, units: job.units });
+    }
+  }
+  const pendingKeys = Number(db.prepare(`SELECT COUNT(*) AS c FROM idempotency_keys WHERE status = 'pending'`).get().c);
+  return {
+    ok: ledger.ok && escrowIssues.length === 0 && pendingKeys === 0,
+    jobsChecked: jobs.length,
+    escrowIssues,
+    pendingKeys,
+    ledger,
+  };
+}
+
+// Recover after an interrupted settlement: clear pending markers, re-run unit
+// resolution and finalize jobs whose units are all resolved.
+export function recoverSettlements(db, now = Date.now(), cfg = { leaseSeconds: 45, maxAttempts: 3 }) {
+  const pendingCleared = Number(db.prepare(`DELETE FROM idempotency_keys WHERE status = 'pending'`).run().changes);
+  sweep(db, now, cfg);
+  let finalized = 0;
+  const open = db.prepare(`SELECT * FROM jobs WHERE status IN ('queued','running')`).all();
+  for (const job of open) {
+    const resolved = Number(db.prepare('SELECT COUNT(*) AS c FROM verifications WHERE job_id = ?').get(job.id).c);
+    if (resolved >= job.units) {
+      withTx(db, () => finalizeJob(db, job.id, cfg, now));
+      finalized++;
+    }
+  }
+  return { pendingCleared, finalized, reconciliation: reconcileSettlements(db) };
+}
+
 export function cancelJob(db, jobId, requester, now = Date.now()) {
   return withTx(db, () => {
     const job = db.prepare('SELECT * FROM jobs WHERE id = ?').get(jobId);
@@ -656,11 +709,15 @@ export function cancelJob(db, jobId, requester, now = Date.now()) {
     for (let unit = 0; unit < job.units; unit++) {
       const verified = db.prepare('SELECT 1 FROM verifications WHERE job_id = ? AND unit = ?').get(jobId, unit);
       if (verified) continue;
+      const cancelKey = `cancel:${jobId}:${unit}`;
+      if (getIdempotencyKey(db, cancelKey)) continue;
+      beginIdempotencyKey(db, cancelKey, `job:${jobId}`, now);
       db.prepare(`UPDATE tasks SET status = 'cancelled' WHERE job_id = ? AND unit = ? AND status IN ('pending','leased')`).run(jobId, unit);
       const txId = 'tx_' + randomUUID();
-      postEntry(db, { txId, from: job.escrow_acct, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Cancelled unit ${unit} of ${jobId}`, now });
-      db.prepare(`INSERT INTO verifications(job_id, unit, outcome, canonical_hash, detail, created_at) VALUES (?,?, 'cancelled', NULL, ?, ?)`)
+      postEntry(db, { txId, from: job.escrow_acct, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Cancelled unit ${unit} of ${jobId}`, idempotencyKey: `${cancelKey}:refund`, now });
+      db.prepare(`INSERT OR IGNORE INTO verifications(job_id, unit, outcome, canonical_hash, detail, created_at) VALUES (?,?, 'cancelled', NULL, ?, ?)`)
         .run(jobId, unit, JSON.stringify({ reason: 'cancelled by requester' }), now);
+      completeIdempotencyKey(db, cancelKey, { outcome: 'cancelled' }, now);
     }
     finalizeJobCancelled(db, JobRow(db, jobId), now);
     return getJob(db, jobId);

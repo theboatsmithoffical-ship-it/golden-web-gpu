@@ -19,10 +19,30 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   amount INTEGER NOT NULL CHECK (amount > 0),
   kind TEXT NOT NULL,
   memo TEXT,
+  idem_key TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_from ON ledger_entries(from_acct);
 CREATE INDEX IF NOT EXISTS idx_ledger_to ON ledger_entries(to_acct);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem ON ledger_entries(idem_key) WHERE idem_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  result TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_nonces (
+  worker_id TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (worker_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS idx_worker_nonces_expires ON worker_nonces(expires_at);
 
 CREATE TABLE IF NOT EXISTS allowances (
   user_id TEXT NOT NULL,
@@ -202,6 +222,8 @@ export function openDb(file = 'data/goldenweb.db') {
   try { db.exec('ALTER TABLE tasks ADD COLUMN deadline INTEGER;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE tasks ADD COLUMN input_hash TEXT;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE jobs ADD COLUMN spec_hash TEXT;'); } catch { /* column already exists */ }
+  try { db.exec('ALTER TABLE ledger_entries ADD COLUMN idem_key TEXT;'); } catch { /* column already exists */ }
+  try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idem ON ledger_entries(idem_key) WHERE idem_key IS NOT NULL;'); } catch { /* index already exists */ }
   return db;
 }
 
