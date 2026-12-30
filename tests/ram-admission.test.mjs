@@ -39,9 +39,9 @@ function setup(t, options = {}) {
   return { db, id, token, submit, check };
 }
 
-function mixed({ db, id }) {
+function mixed({ db, id }, policy = { runnerBytes: 512 * MIB, maxRamBytes: 2048 * MIB }) {
   const store = createRamStore(db);
-  let seq = 0;
+  let seq = 0, boot;
   function sample(room, overrides, now = NOW) {
     return {
       platform: 'linux', arch: 'x86_64', sampledAt: now, reportSeq: ++seq,
@@ -49,18 +49,12 @@ function mixed({ db, id }) {
       pressurePct: 50, pressure: false, swapUsedBytes: null,
       ...(room !== undefined && { hostHeadroomBytes: room }),
       capacityBytes: 512 * MIB, contributableBytes: 512 * MIB,
-      reservedBytes: 0, usedBytes: 0, stagedBytes: 0, ...overrides,
+      reservedBytes: 0, usedBytes: 0, stagedBytes: 0, ...policy, ...overrides,
     };
   }
   function report(room, overrides = {}, bootId = 'boot', now = NOW) {
-    const telemetry = sample(room, overrides, now);
-    store.report(id, bootId, telemetry, now, true);
-    // Simulate only optional fields omitted by M4 stores, leaving all other
-    // counters, order, boot and freshness to the actual report path.
-    for (const key of ['hostHeadroomBytes', 'runnerBytes', 'maxRamBytes']) {
-      if (telemetry[key] !== undefined) db.prepare(`UPDATE ram_providers SET telemetry=json_insert(telemetry, ?, ?)
-        WHERE worker_id=?`).run(`$.${key}`, telemetry[key], id);
-    }
+    store.report(id, bootId, sample(room, overrides, now), now, boot !== bootId);
+    boot = bootId;
   }
   const reserve = (bytes, requestId) => store.begin('principal', {
     op: 'reserve', workerId: id, requestId, jobId: 'objects', bytes, ttlMs: 20_000,
@@ -110,7 +104,7 @@ test('mixed ordinary work respects pressure, stale boots, RAM-only status and co
   const { db, id, token, submit, check } = fixture;
   const { report, store } = mixed(fixture);
   const job = submit();
-  report(undefined); // Mixed M4 report has no effective host budget.
+  report(undefined); // Signed limits alone do not prove fresh headroom.
   check(job, null);
   report(1024 * MIB, { pressure: true, contributableBytes: 0 });
   check(job, null);
@@ -128,6 +122,80 @@ test('mixed ordinary work respects pressure, stale boots, RAM-only status and co
   check(job, null, later); // A fresh provider poll cannot replace the compute heartbeat.
   heartbeat(db, id, token, cfg, later);
   check(job, 'cpu', later); // No free object slots, but safe local capacity.
+});
+
+test('signed runner and owner limits must be a consistent safe-integer pair', t => {
+  const fixture = setup(t);
+  const { report } = mixed(fixture, {});
+  const stored = () => JSON.parse(fixture.db.prepare('SELECT telemetry FROM ram_providers').get().telemetry);
+  const runnerBytes = 512 * MIB, maxRamBytes = 768 * MIB;
+  report(2048 * MIB, { runnerBytes, maxRamBytes, extra: 'discard' });
+  const accepted = stored();
+  assert.equal(accepted.runnerBytes, runnerBytes);
+  assert.equal(accepted.maxRamBytes, maxRamBytes);
+  assert.equal(Object.hasOwn(accepted, 'extra'), false);
+  for (const invalid of [{ runnerBytes }, { maxRamBytes }, { runnerBytes, maxRamBytes: runnerBytes - 1 },
+    { runnerBytes: 0, maxRamBytes: 0 }]) {
+    assert.throws(() => report(2048 * MIB, invalid), { code: 'INVALID' });
+  }
+  for (const bad of [undefined, null, false, '1', -1, 1.5, 2 ** 53]) {
+    assert.throws(() => report(2048 * MIB, { runnerBytes: bad, maxRamBytes }), { code: 'INVALID' });
+    assert.throws(() => report(2048 * MIB, { runnerBytes: 0, maxRamBytes: bad }), { code: 'INVALID' });
+  }
+  assert.deepEqual(stored(), accepted);
+});
+
+test('a small signed runner fits at sharing saturation; missing policy blocks mixed work in either order', t => {
+  const fixture = setup(t);
+  const { report, reserve, store } = mixed(fixture, {});
+  const job = fixture.submit();
+  report(2048 * MIB); // A legacy report can have headroom but no owner policy.
+  fixture.check(job, null);
+  const policy = { runnerBytes: 128 * MIB, maxRamBytes: 768 * MIB };
+  report(128 * MIB - 1, { ...policy, contributableBytes: 0 });
+  fixture.check(job, null);
+  report(128 * MIB, { ...policy, contributableBytes: 0 });
+  fixture.check(job, 'cpu');
+  report(2048 * MIB, policy);
+  const slot = reserve(1, 'before-drop');
+  store.deliverable(slot, NOW);
+  report(2048 * MIB); // Never carry forward limits omitted by a new poll.
+  assert.throws(() => store.deliverable(slot, NOW), { code: 'CAPACITY' });
+  store.cancel(slot, 'CAPACITY');
+  assert.equal(reserve(1, 'after-drop').outcome.code, 'CAPACITY');
+});
+
+test('RAM-only policy permits sharing up to the owner limit but never a compute claim', t => {
+  const fixture = setup(t);
+  const maxRamBytes = 256 * MIB;
+  const { report, reserve, store } = mixed(fixture, { runnerBytes: 0, maxRamBytes });
+  report(2048 * MIB);
+  fixture.check(fixture.submit(), null); // Even with an online compute registration.
+  assert.equal(reserve(maxRamBytes + 1, 'over').outcome.code, 'CAPACITY');
+  const fit = reserve(maxRamBytes, 'exact');
+  store.deliverable(fit, NOW);
+  report(2048 * MIB, { maxRamBytes: maxRamBytes - 1 });
+  assert.throws(() => store.deliverable(fit, NOW), { code: 'CAPACITY' });
+});
+
+test('a 768 MiB owner cap leaves exactly 256 MiB for sharing alongside a 512 MiB runner', t => {
+  const fixture = setup(t);
+  const { report, reserve, store } = mixed(fixture, { runnerBytes: 512 * MIB, maxRamBytes: 768 * MIB });
+  report(2048 * MIB); // Physical headroom and engine capacity both exceed the remaining owner budget.
+  const job = fixture.submit();
+  const over = reserve(256 * MIB + 1, 'ram-first');
+  assert.equal(over.workerId, fixture.id);
+  fixture.check(job, null);
+  store.cancel(over, 'TIMEOUT');
+  const fit = reserve(256 * MIB, 'ram-exact');
+  fixture.check(job, 'cpu');
+  store.deliverable(fit, NOW);
+  report(2048 * MIB, { maxRamBytes: 768 * MIB - 1 });
+  assert.throws(() => store.deliverable(fit, NOW), { code: 'CAPACITY' });
+  store.cancel(fit, 'CAPACITY');
+  report(2048 * MIB);
+  assert.equal(reserve(256 * MIB + 1, 'compute-first').outcome.code, 'CAPACITY');
+  store.deliverable(reserve(256 * MIB, 'compute-exact'), NOW);
 });
 
 test('the last byte cannot be leased twice in either order, including a rechecked delivery', t => {
@@ -149,7 +217,7 @@ test('the last byte cannot be leased twice in either order, including a rechecke
   assert.throws(() => store.deliverable(fit, NOW), { code: 'CAPACITY' });
   store.cancel(fit, 'CAPACITY');
   cancelJob(db, job.id, 'alice', NOW);
-  assert.ok(reserve(512 * MIB, 'free').command);
+  assert.equal(reserve(512 * MIB, 'free').workerId, fixture.id);
 });
 
 test('mixed host cap covers runner growth plus pending promises even if a poll already reflects them', t => {
