@@ -1,5 +1,10 @@
 # Golden Web RAM sharing: approved plan
 
+**Scope extended from M4 through Milestone 7 (not yet verified).** Keep all
+M0–M4 gates. The additional targets are safe mixed compute and RAM scheduling
+(M5), opt-in recovery from volatile checkpoints (M6) and measured operating
+limits (M7). M8 (AI) is out of scope.
+
 **Target through Milestone 4:** an authenticated requester on one host can lease
 space on a second, consenting host and store, read, change and delete volatile
 objects there. The provider can stop sharing locally at any time. The proof is
@@ -172,14 +177,113 @@ verified TLS. Record host roles, commands, versions, object hashes and before/
 after counters. Label loopback separately; it cannot prove two-host operation.
 Measure latency and throughput with reproducible payloads and report failures.
 
-### M5–M8 — future work
+### M5 — RAM-aware compute scheduling
 
-| Milestone | Work and proof |
-| --- | --- |
-| M5 — RAM-aware compute scheduling | Share eligibility and byte accounting between actual task claims and scheduler helpers. Distinguish local working set, VRAM and remote object capacity. Prove concurrent compute and object usage respects headroom, retries and settlement. |
-| M6 — checkpoint recovery | Add opt-in, versioned, integrity-checked checkpoints for resumable work. Prove recovery on another worker from an authorized surviving checkpoint and recomputation when volatile state is lost. Verify single settlement. |
-| M7 — hardening and benchmarks | Run sustained pressure, churn, fault and capacity tests on supported platforms. Compare local, loopback and two-host runs with payload size, concurrency, network, sample count, p50/p95/p99 latency, MiB/s, CPU, peak RSS, staging high-water mark, errors and cleanup time. Publish measured limits and operating guidance. |
-| M8 — AI (future) | Evaluate explicit opt-in model/cache use only after correctness, privacy and cost review. Compare against local execution; require a measured benefit and safe fallback before enabling any workload. |
+Use one resource-fit rule in `src/scheduler.mjs` (`chooseBackend`, `rankNodes`)
+and `src/network.mjs` (`claimTask`, `hasEligibleWorker`). Convert MiB inputs to
+checked bytes. Require the local working set on every backend, including GPU
+fallbacks; preserve the `high_mem` default. Check VRAM on the selected device
+separately. Only an authorized object lease can supply remote bytes. They cannot
+satisfy `minRamMb` or `minVramMb`. Keep compute-only workers eligible without
+sharing, and exclude RAM-only workers from compute claims.
+
+On a mixed host, derive headroom from fresh availability and effective OS limits,
+owner caps, the free floor, pressure threshold and runtime overhead. Budget all
+concurrent runners, including growth beyond current RSS. A Node heap limit is
+not an RSS cap. Reconcile pending and live promises in `src/ram/store.mjs` with
+the [memory model](MEMORY_MODEL.md): used and staged bytes sit inside reserved
+bytes; `contributableBytes` is already net of reported reservations and is not
+the host's compute budget.
+
+Recheck and charge slots and bytes atomically with each task lease or RAM
+reservation. Serialize local checks before runner launch and object admission;
+block unsafe mixed admissions on stale reports or pressure. Keep the relay and
+pressure checks running during compute. Fence late attempts and reclaim each
+charge once on refusal, completion, failure, cancellation or expiry. Do not
+reuse uncertain capacity until cleanup or safe expiry.
+
+**Gate:** compare scheduler decisions with real worker claims on the same
+inputs, including insufficient local RAM with ample VRAM or remote capacity.
+Race the last bytes in both admission orders with a live runner and staged
+update. Test exact fit, one byte over, pressure, stop, retries and lease loss.
+Require no overcommit or leaked charges. Skip non-fitting tasks while preserving
+priority, age, replica separation and fair payment to verified replicas. Check
+unchanged quotes, 85/15 settlement and refunds; no RAM charge or reward.
+
+### M6 — opt-in recovery from remote checkpoints
+
+1. Support at least one deterministic built-in from `src/jobs.mjs`, for example
+   `sha256_iter` at completed iteration boundaries. Add bounded progress and
+   resume input to `src/job-runner.mjs` and `src/worker.mjs`. Keep ordinary
+   execution for unsupported jobs and when checkpointing is off.
+2. Require explicit requester authorization linking the compute task to a RAM
+   principal and job. Scope signed worker access to the current assignment over
+   verified TLS. A compute identity or job ID alone grants no RAM access. Keep
+   requester keys off workers, worker keys separate, and all credentials out of
+   the sandbox, sidecar and checkpoint. The worker supervisor handles I/O.
+3. Write through the M4 relay to a consenting, independent provider's supervised
+   Rust engine. Keep its bounded lease alive across compute reassignment. Publish
+   a reference only after confirmed, atomic publication. In `src/checkpoint.mjs`
+   retain only metadata: task, replica, attempt, input hash, format, progress,
+   provider boot, allocation, lease version, object ID, generation, length and
+   digest. Never put checkpoint payloads in SQLite (including the legacy JSON
+   state), logs, receipts or files.
+4. Fence superseded writers. On reclaim, reauthorize the new attempt and read
+   the pinned generation. Check scope, freshness, format, input, length, digest
+   and valid progress before resuming. For missing, expired, corrupt, stale or
+   unauthorized state, discard the reference and recompute from the original
+   input without widening access. Delete and release on completion or cancellation;
+   bound orphan cleanup by expiry.
+
+**Gate:** observe worker A holding the actual task lease and a confirmed
+checkpoint strictly between start and finish. Kill A, keep the remote provider
+alive, and let the normal sweep and claim path assign the task to worker B.
+Verify the saved progress against a clean run and trace B reading that generation
+and executing only the remaining steps. Repeat with provider loss, corruption
+and revoked access; require a restart at zero. In each case compare the final
+result and hash with the deterministic oracle. Replay late results and settlement
+recovery; require one verification and one set of ledger entries per unit,
+balanced escrow and no payout for partial work. Inspect the database and logs
+for checkpoint payloads and secrets, and confirm resource cleanup.
+
+### M7 — sustained hardening and benchmarks
+
+Run repeatable, bounded soaks on Windows, Linux and macOS. Record the seed,
+duration, operation and byte limits, concurrency, abort thresholds and cleanup
+deadline up front. Exercise multiple lease and pressure/recovery cycles with
+mixed compute, allocation and object churn. Test below, at and above quota
+using small owner caps, not host exhaustion. Include stalled transfers, lost
+acknowledgements, partitions, owner stop, worker and engine death, coordinator
+restart and stale retries. Keep an independent stop control.
+
+**Safety gate:** check digests and sampled host headroom throughout. Require
+bounded queues, staging, retry state and RSS across cycles, timely backpressure,
+no stale handle success or duplicate settlement, and recovery only after fresh
+healthy reports. Time cleanup to confirmed baseline counters and child exit
+where applicable. A missing report is not proof of reclamation.
+
+Extend `scripts/ram-benchmark.mjs` and the [test runbook](TESTING.md) to compare:
+
+- Local buffer copy as a reference, without attributing service costs to it.
+- Single-host loopback through the real signed HTTPS relay and Rust engine.
+- Two distinct physical hosts with owner consent: requester and coordinator on
+  A, pinned provider on B. Record independent evidence from both hosts; a CLI
+  topology label or two processes on one host cannot establish this result.
+
+Use identical reproducible payloads (e.g. 64 KiB, 1 MiB and 8 MiB) at one and
+multiple concurrent clients within the agreed budget. Verify readbacks. Record
+revision, build, commands, hardware, OS, network type, bandwidth and RTT, caps,
+warmups excluded, duration and sample counts per size, concurrency and operation.
+Report p50/p95/p99 latency with percentile method and small-sample caveats,
+useful MiB/s from verified bytes over elapsed wall time, CPU time and peak RSS
+per process, staging high-water mark, errors by type, retries and cleanup time.
+Document sampling intervals and distinguish snapshots from measured peaks.
+
+**Evidence gate:** publish sanitized results including failures, measured limits,
+bottlenecks and risks from volatile loss, pressure and relay overhead. Give
+operators tested settings for caps, headroom, concurrency and TTL, plus monitoring,
+stop, recovery and rollback steps. Mark missing platforms, metrics or two-host
+runs unverified; do not extrapolate from fixtures or loopback.
 
 ## Release checks and risks
 
