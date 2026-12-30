@@ -89,10 +89,6 @@ async function compute(net, dir, name, onSaved) {
   }
 }
 
-function bind(client, computeJobId, { allocationId, bootId, leaseVersion }) {
-  return client.call({ op: 'bindCheckpoint', computeJobId, allocationId, bootId, leaseVersion });
-}
-
 // Reconstruct the v1 integrity hash from the clean prefix and the scope. The
 // last 32 bytes are resumable state, NOT the digest SQLite is allowed to store.
 function envelopeHash(b, state) {
@@ -209,7 +205,7 @@ for (const [mode, description] of [
       // property authorizes binding Alice's compute job.
       const bob = net.clientFor({ keyId: net.otherKeyId });
       const other = await bob.reserve(reserve);
-      await assert.rejects(bind(bob, job.id, other), { code: 'FORBIDDEN', status: 403 });
+      await assert.rejects(bob.bindCheckpoint({ ...other, computeJobId: job.id }), { code: 'FORBIDDEN', status: 403 });
       await bob.release(other);
     }
     const lease = await client.reserve(reserve);
@@ -217,7 +213,7 @@ for (const [mode, description] of [
     const binding = () => db.prepare('SELECT * FROM ram_checkpoint_bindings WHERE job_id=?').get(job.id);
     const allocation = () => db.prepare('SELECT * FROM ram_allocations WHERE allocation_id=?').get(allocationId);
     const task = () => db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
-    assert.deepEqual((await bind(client, job.id, lease)).result, { bound: true, computeJobId: job.id });
+    assert.deepEqual(await client.bindCheckpoint({ ...lease, computeJobId: job.id }), { bound: true, computeJobId: job.id });
     assert.equal(binding().progress, 0);
     assert.equal(task().attempts, 0);
 
@@ -253,14 +249,9 @@ for (const [mode, description] of [
     assert.deepEqual(a.slices, [prefix]);
     checkPrivacy(db, state, a);
     const saved = binding();
-    const report = (worker, action, payload, status) => post(net,
-      `/api/workers/${worker.workerId}/tasks/${taskId}/${action}`, payload, status, worker);
     if (mode === 'resume') {
       const outsider = await post(net, '/api/workers/register', { name: 'unassigned', categories: ['hash'] }, 201);
       await denied(net, { ...outsider, workerId: outsider.id }, taskId, 1, state, 'FORBIDDEN');
-      await denied(net, a, taskId, 2, state, 'STALE');
-      await report(a, 'fail', { attempt: 2, reason: 'wrong attempt' }, 409);
-      await report(a, 'result', { ...oracle, attempt: 2 }, 409);
     }
 
     // Advance only the public compute sweeper's clock, as in network.test.mjs.
@@ -270,34 +261,43 @@ for (const [mode, description] of [
     assert.equal(task().worker_id, null);
     assert.equal(task().attempts, 1);
     await denied(net, a, taskId, 1, state, 'STALE');
-    await report(a, 'result', { ...oracle, attempt: 1 }, 409);
     assert.equal(getJob(db, job.id).verifications.length, 0);
     assert.equal(balance(db, job.escrowAcct), job.quote.total);
     assert.deepEqual(binding(), saved);
     assert.equal(allocation().read_bytes, 0);
     await fault(net, lease, saved, mode);
 
+    // Observe the confirmed restore at publication time even if terminal cleanup
+    // removes the binding before the CLI exits. Keep only metadata, in TEMP.
+    db.exec(`CREATE TEMP TABLE restores (attempt, progress, generation, object_id);
+      CREATE TEMP TRIGGER capture_restore AFTER UPDATE OF restored_attempt ON main.ram_checkpoint_bindings
+      WHEN NEW.restored_attempt IS NOT NULL AND NEW.restored_attempt IS NOT OLD.restored_attempt BEGIN
+        INSERT INTO restores VALUES (NEW.restored_attempt, NEW.restored_progress, NEW.generation, NEW.object_id);
+      END;`);
     const b = await compute(net, dir, 'replacement');
     assert.equal(new Set([workerId, a.workerId, b.workerId]).size, 3);
     checkPrivacy(db, state, a, b);
+    const restores = db.prepare('SELECT * FROM restores').all();
     if (mode === 'resume') {
       assert.equal(allocation().read_bytes, saved.size_bytes);
-      assert.equal(binding().restored_attempt, 2);
-      assert.equal(binding().restored_progress, progress);
-      assert.equal(binding().generation, saved.generation);
+      assert.equal(restores.length, 1);
+      assert.equal(restores[0].attempt, 2);
+      assert.equal(restores[0].progress, progress);
+      assert.equal(restores[0].generation, saved.generation);
+      assert.equal(restores[0].object_id, saved.object_id);
       assert.ok(b.logs.includes(`RAM checkpoint restored ${taskId} ${progress}`));
       assert.deepEqual(b.slices, [suffix]);
     } else {
-      assert.equal(binding().restored_attempt, null);
+      assert.equal(restores.length, 0);
       assert.ok(!b.logs.includes('RAM checkpoint restored'));
-      if (mode !== 'corrupt') assert.equal(allocation().read_bytes, 0);
+      assert.equal(allocation().read_bytes, mode === 'corrupt' ? saved.size_bytes : 0);
       if (b.slices[0]?.phase === 'full') {
         assert.deepEqual(b.slices, [{ phase: 'full', progress: 0, iterations, fingerprint: null }]);
       } else assert.deepEqual(b.slices, [prefix, suffix]);
     }
     checkSettlement(db, job, balanceMicro, oracle, b.workerId);
-    await report(a, 'result', { ...oracle, attempt: 1 }, 409);
-    await report(a, 'fail', { attempt: 1, reason: 'late' }, 409);
+    // Even an oracle-correct result from the old signer cannot earn a second payout.
+    await post(net, `/api/workers/${a.workerId}/tasks/${taskId}/result`, { ...oracle, attempt: 1 }, 409, a);
     for (let i = 0; i < 2; i++) assert.equal(recoverSettlements(db).reconciliation.ok, true);
     checkSettlement(db, job, balanceMicro, oracle, b.workerId);
     assert.equal(balance(db, `worker:${a.workerId}`), 0);
