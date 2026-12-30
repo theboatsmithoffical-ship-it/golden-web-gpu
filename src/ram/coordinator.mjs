@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { resolveTls } from '../tls.mjs';
 import { createRamAuthorization } from './authorization.mjs';
+import { createRamCheckpoints } from './checkpoints.mjs';
 import { validateCommand, validId } from './commands.mjs';
 import { check, fields, statusOf } from './confirmation.mjs';
 import { createRamStore, ReportSequenceError } from './store.mjs';
@@ -48,12 +49,14 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
   const responses = new Set();
   const polls = new Map();
   const commands = new Map();
+  const checkpoints = createRamCheckpoints(db, (principal, header, bytes, guard) =>
+    new Promise(resolve => dispatch(principal, header, bytes, encodeFrame(header, bytes), { resolve, guard })));
   let closed = false;
 
   function finish(slot, outcome, bytes) {
     clearTimeout(slot.timer);
     commands.delete(slot.workerId);
-    for (const res of slot.waiters) reply(res, outcome, bytes);
+    for (const respond of slot.waiters) respond(outcome, bytes);
     slot.bytes = undefined;
   }
 
@@ -90,12 +93,12 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
   function deliver(slot, res) {
     const now = Date.now();
     if (deadline(slot, now)) return reply(res, { ok: false, code: 'STALE' });
-    if (!slot.delivered) {
-      try { store.deliverable(slot, now); }
-      catch (err) {
-        cancel(slot, err.code || 'UNAVAILABLE');
-        return reply(res, IDLE);
-      }
+    try {
+      slot.guard?.(); // Delegated compute authority can expire between polls.
+      if (!slot.delivered) store.deliverable(slot, now);
+    } catch (err) {
+      cancel(slot, err.code || 'UNAVAILABLE');
+      return reply(res, IDLE);
     }
     // A lost poll response is retried with the same commandId and exact bytes.
     if (reply(res, { ok: true, result: { command: slot.command } }, slot.bytes)) slot.delivered = true;
@@ -112,26 +115,32 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
     });
   }
 
-  function dispatch(principal, header, bytes, raw, res) {
+  // Both HTTP requesters and delegated checkpoints use the same admission,
+  // in-flight limits, provider slot, deadlines and confirmed M4 result.
+  function dispatch(principal, header, bytes, raw, { res, resolve, guard }) {
     validateCommand(header, bytes);
+    if (res && header.objectId) check(!checkpoints.dedicated(header.allocationId), 'FORBIDDEN');
+    const respond = res ? (outcome, data) => reply(res, outcome, data)
+      : (outcome, data) => resolve({ ...outcome, bytes: data });
     const now = Date.now();
     const slot = store.begin(principal, header, digest(raw), bytes.length, commands, now);
-    if (slot.outcome) return reply(res, slot.outcome);
+    if (slot.outcome) return respond(slot.outcome);
     if (slot.waiting) {
       // Allow a single duplicate requester to join the in-flight mutation.
       const active = commands.get(slot.workerId);
       check(active?.command.commandId === slot.waiting && active.waiters.size < 2, 'UNAVAILABLE');
-      active.waiters.add(res);
-      res.once('close', () => active.waiters.delete(res));
+      active.waiters.add(respond);
+      res?.once('close', () => active.waiters.delete(respond));
       return;
     }
-    slot.waiters = new Set([res]);
+    slot.waiters = new Set([respond]);
+    slot.guard = guard;
     slot.bytes = bytes;
     slot.deadline = Math.min(slot.expiresAt, now + COMMAND_MS);
     slot.timer = setTimeout(() => deadline(slot, Date.now()), slot.deadline - now);
     commands.set(slot.workerId, slot);
     // An aborted HTTP response is not permission to execute a mutation twice.
-    res.once('close', () => slot.waiters.delete(res));
+    res?.once('close', () => slot.waiters.delete(respond));
     const waiting = takePoll(slot.workerId);
     if (waiting) deliver(slot, waiting);
   }
@@ -185,7 +194,7 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
       check(!closed && reading.size < MAX_READING && responses.size < MAX_RESPONSES, 'UNAVAILABLE');
       check(req.method === 'POST' && !req.url.includes('?'));
       const requestPath = /^\/api\/ram\/v1\/request\/([\w-]{1,64})$/.exec(req.url);
-      const workerPath = /^\/api\/ram\/v1\/worker\/([\w-]{1,64})\/(hello|poll|result|bye)$/.exec(req.url);
+      const workerPath = /^\/api\/ram\/v1\/worker\/([\w-]{1,64})\/(hello|poll|result|bye|checkpoint)$/.exec(req.url);
       check(requestPath || workerPath, 'NOT_FOUND');
       check(req.headers['content-type']?.trim().toLowerCase() === TYPE && !req.headers['content-encoding']);
       responses.add(res);
@@ -207,11 +216,18 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
         const [, id, action] = workerPath;
         const row = auth.worker(req, id, raw);
         check(row.id === id, 'UNAUTHORIZED');
-        worker(id, action, raw, res);
+        if (action === 'checkpoint') {
+          const { header, bytes } = decodeFrame(raw);
+          const response = await checkpoints.worker(row, header, bytes);
+          reply(res, { ok: true, result: response.result }, response.bytes);
+        } else worker(id, action, raw, res);
       } else {
         const { header, bytes } = decodeFrame(raw);
         const principal = auth.requester(req, requestPath[1], raw, header.jobId);
-        dispatch(principal, header, bytes, raw, res);
+        if (header.op === 'bindCheckpoint') {
+          const result = checkpoints.bind(principal, header, bytes, digest(raw));
+          reply(res, { ok: true, result });
+        } else dispatch(principal, header, bytes, raw, { res });
       }
     } catch (err) {
       if (!req.complete || closed) res.shouldKeepAlive = false;
