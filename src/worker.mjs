@@ -66,6 +66,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
   const base = coordinator.replace(/\/$/, '');
   let stopping = false;
   let relay = null;
+  let withdrawal = null;
+  let scheduleTimer;
   let token = ram ? null : initialToken;
   let tokenExpiresAt = initialTokenExpiresAt;
   let rotating = false;
@@ -118,29 +120,67 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     await api('POST', `/api/workers/${workerId}/heartbeat`, {});
   }
 
+  // Withdrawal destroys the boot and its objects. Resume only resumes compute;
+  // sharing requires an explicit worker restart with an eligible host policy.
+  function withdrawRam() {
+    if (!ram || !state.running) return;
+    clearTimeout(scheduleTimer);
+    // Latch even while enrollment/import is pending, before a relay exists.
+    return withdrawal ??= relay?.stop() ?? Promise.resolve();
+  }
+
+  function enforceRamPolicy() {
+    if (!ram || !state.running || withdrawal) return;
+    clearTimeout(scheduleTimer);
+    const { maxRamMb, schedule } = hostControls.getLimits();
+    const validTime = value => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+    if (!Number.isSafeInteger(maxRamMb) || maxRamMb < Math.ceil(ram.capacityBytes / 1024 ** 2) ||
+        (schedule && (!validTime(schedule.start) || !validTime(schedule.end))) || !hostControls.canAcceptWork()) {
+      return withdrawRam();
+    }
+    if (schedule) {
+      // Host schedules have minute precision. Recheck at the boundary even
+      // during a long poll, an outstanding compute task, or RAM-only mode.
+      scheduleTimer = setTimeout(enforceRamPolicy, 60_000 - Date.now() % 60_000);
+      scheduleTimer.unref?.();
+    }
+  }
+
+  async function startProvider() {
+    relay = null;
+    withdrawal = null;
+    enforceRamPolicy();
+    // Registration creates an online compute worker. Withdraw that slot
+    // before hello in RAM-only mode, including when reusing an identity.
+    const status = ram.only ? 'paused' : 'online';
+    const updated = await api('POST', `/api/workers/${workerId}/status`, { status });
+    if (!updated?.ok || updated.status !== status) throw new Error('Worker status not accepted');
+    if (withdrawal) return;
+    const createRelay = ram.createRelay ?? (await import('./ram/relay.mjs')).createRamRelay;
+    enforceRamPolicy();
+    if (withdrawal) return;
+    relay = createRelay({ ...ram, coordinator, workerId, privateKey });
+    try { await relay.start(); }
+    catch (err) { if (!withdrawal) throw err; }
+    enforceRamPolicy();
+    if (withdrawal) return;
+    onRamReady?.(workerId);
+    if (ram.only) {
+      const error = await relay.done;
+      if (error) throw error;
+    } else {
+      // Polling and IPC continue even while a compute assignment is running.
+      relay.done.then(error => { if (error) log(`RAM provider stopped: ${error.message}`); });
+    }
+  }
+
   async function runLoop() {
     state.running = true;
     let lastBeat = 0;
     try {
       if (ram) {
-        // Registration creates an online compute worker. Withdraw that slot
-        // before hello in RAM-only mode, including when reusing an identity.
-        const status = ram.only ? 'paused' : 'online';
-        const updated = await api('POST', `/api/workers/${workerId}/status`, { status });
-        if (!updated?.ok || updated.status !== status) throw new Error('Worker status not accepted');
-        const { createRamRelay } = await import('./ram/relay.mjs');
-        if (stopping) return state;
-        relay = createRamRelay({ ...ram, coordinator, workerId, privateKey });
-        await relay.start();
-        if (stopping) return state;
-        onRamReady?.(workerId);
-        if (ram.only) {
-          const error = await relay.done;
-          if (error) throw error;
-          return state;
-        }
-        // Polling and IPC continue even while a compute assignment is running.
-        relay.done.then(error => { if (error) log(`RAM provider stopped: ${error.message}`); });
+        await startProvider();
+        if (ram.only || stopping) return state;
       }
       while (!stopping && state.tasksDone + state.tasksFailed < maxTasks) {
         if (!hostControls.canAcceptWork()) { await sleep(pollMs); continue; }
@@ -183,7 +223,7 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     } catch (err) {
       if (!ram || !stopping) throw err;
     } finally {
-      if (relay) await relay.stop();
+      if (ram) await withdrawRam();
       state.running = false;
     }
     return state;
@@ -203,13 +243,12 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     async stop() {
       stopping = true;
       hostControls.disconnect();
-      const stopped = relay?.stop();
+      if (ram) await withdrawRam(); // Includes engine shutdown and the bounded signed bye.
       try { await api('POST', `/api/workers/${workerId}/status`, { status: 'stopped' }); } catch { /* best effort */ }
-      await stopped;
     },
-    pause() { hostControls.pause(); },
+    pause() { hostControls.pause(); return withdrawRam(); },
     resume() { hostControls.resume(); },
-    disconnect() { hostControls.disconnect(); stopping = true; return relay?.stop(); },
+    disconnect() { hostControls.disconnect(); stopping = true; return withdrawRam(); },
     reconnect() {
       hostControls.reconnect();
       if (ram && stopping && state.running) {
@@ -221,10 +260,19 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     },
     hostStatus() {
       const status = hostControls.status();
-      if (ram) status.ram = relay?.status() ?? { running: false, capacityBytes: ram.capacityBytes };
+      if (ram) status.ram = {
+        capacityBytes: ram.capacityBytes, running: false, ...relay?.status(), restartRequired: !!withdrawal,
+      };
       return status;
     },
-    setLimits(l) { hostControls.setLimits(l); },
+    setLimits(l) {
+      const previous = ram && hostControls.getLimits();
+      hostControls.setLimits(l);
+      if (!ram || !state.running) return;
+      const reduced = ['maxRamMb', 'maxCpuPct', 'maxBandwidthKbps', 'maxConcurrent']
+        .some(key => l?.[key] < previous[key]);
+      return reduced ? withdrawRam() : enforceRamPolicy();
+    },
   };
 }
 
@@ -239,6 +287,7 @@ async function cli() {
   };
   const flag = (name) => args.includes(`--${name}`);
   const ram = readRamOptions(args);
+  const ownerIpc = ram && typeof process.send === 'function';
   // TLS trust for self-signed / custom-CA coordinators (local demos).
   const caArg = (() => { const i = args.indexOf('--ca'); return i >= 0 && args[i + 1] ? args[i + 1] : (process.env.GW_TLS_CA || ''); })();
   const insecure = flag('insecure') || process.env.GW_TLS_INSECURE === '1' || process.env.GW_TLS_INSECURE === 'true';
@@ -316,12 +365,19 @@ async function cli() {
   }
   let shutdownPromise;
   const shutdown = () => {
-    if (shutdownPromise) return;
+    if (shutdownPromise) return shutdownPromise;
     console.log('Stopping worker (emergency stop)...');
     shutdownPromise = worker.stop().then(() => process.exit(0));
+    return shutdownPromise;
   };
   process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  if (!ownerIpc || process.platform !== 'win32') process.on('SIGTERM', shutdown);
+  if (ownerIpc) {
+    // Only the private Node IPC channel inherited from the launching parent.
+    if (!process.connected) return shutdown();
+    process.on('message', message => { if (message?.type === 'gw-ram-stop') shutdown(); });
+    process.once('disconnect', shutdown);
+  }
   console.log(`Worker ${creds.workerId} connected to ${coordinator}. Press Ctrl+C to stop.`);
   const final = await worker.start();
   if (shutdownPromise) await shutdownPromise;
