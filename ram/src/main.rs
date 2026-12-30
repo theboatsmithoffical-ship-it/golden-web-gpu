@@ -183,3 +183,53 @@ fn main() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &str) -> Option<Config> {
+        Config::parse(args.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn service_requires_explicit_limits_and_unique_valid_flags() {
+        const BASE: &str = "--boot-id abcdef12-3456-4321-9876-1234567890ab --capacity-bytes 1024";
+        assert!(parse(BASE).is_none());
+        assert!(parse("--boot-id invalid --capacity-bytes 1024 --min-free-bytes 1").is_none());
+        assert!(parse("--diagnose").unwrap().diagnose);
+        let service = format!("{BASE} --min-free-bytes 0");
+        assert_eq!(parse(&service).unwrap().policy.capacity_bytes, 1024);
+        for invalid in [
+            "--capacity-bytes 2",
+            "--max-percent 101",
+            "--max-pressure-pct -1",
+            "--max-allocations 0",
+            "--max-lifetime-ms 9007199254740992",
+            "--max-lifetime-ms 1e4",
+            "--unknown 1",
+            "--max-percent",
+        ] {
+            assert!(
+                parse(&format!("{service} {invalid}")).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn wall_clock_corrections_cannot_delay_expiry() {
+        let start = Instant::now();
+        let mut clock = Clock {
+            anchor: start,
+            epoch: Duration::from_secs(100),
+        };
+        for (elapsed, wall, expected) in [(1, 90, 101), (2, 200, 200), (5, 105, 203)] {
+            clock.advance(
+                start + Duration::from_secs(elapsed),
+                Duration::from_secs(wall),
+            );
+            assert_eq!(clock.epoch, Duration::from_secs(expected));
+        }
+    }
+}
