@@ -68,7 +68,7 @@ function launchWorker({ coordinator, caPath, creds, bin, register }) {
     '--ram-min-free-mb', '1', '--ram-max-pressure-pct', '100', '--ram-bin', bin,
     '--coordinator', coordinator, '--ca', caPath, '--creds', creds,
     ...(register ? ['--register'] : []),
-  ], { cwd: ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  ], { cwd: ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore', 'ipc'] });
 
   const ready = Promise.withResolvers();
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -79,17 +79,41 @@ function launchWorker({ coordinator, caPath, creds, bin, register }) {
   child.on('error', ready.reject);
   const closed = new Promise(resolve => child.once('close', (code, signal) => {
     ready.reject(new Error(`RAM worker exited before readiness (${signal ?? code})`));
-    resolve();
+    resolve({ code, signal });
   }));
   const timer = setTimeout(() => ready.reject(new Error('Timed out waiting for RAM provider readiness')), 45_000);
+  const running = () => child.pid && child.exitCode === null && child.signalCode === null;
+  let stopRequested = false;
+
+  // SIGTERM forcibly terminates a Windows child. Exercise the CLI's orderly
+  // shutdown and require a clean process exit, not merely a successful IPC send.
+  async function withdraw() {
+    if (!running() || !child.connected) throw new Error('RAM worker IPC is not connected');
+    stopRequested = true;
+    const timeout = Promise.withResolvers();
+    const deadline = setTimeout(() => timeout.reject(new Error('RAM worker withdrawal timed out')), 7_500);
+    try {
+      const sent = new Promise((resolve, reject) => {
+        child.send({ type: 'gw-ram-stop' }, err => err ? reject(err) : resolve());
+      });
+      const [, { code, signal }] = await Promise.race([Promise.all([sent, closed]), timeout.promise]);
+      if (code !== 0 || signal) throw new Error(`RAM worker withdrawal failed (${signal ?? code})`);
+    } finally { clearTimeout(deadline); }
+  }
+
   return {
     ready: ready.promise.finally(() => clearTimeout(timer)),
-    async stop(crash) {
-      const alive = child.pid && child.exitCode === null && child.signalCode === null;
-      const sent = alive && child.kill(crash ? 'SIGKILL' : 'SIGTERM');
-      if (crash && !sent) throw new Error('RAM worker was not running at the crash point');
-      const force = setTimeout(() => child.kill('SIGKILL'), 3_000);
-      try { await closed; } finally { clearTimeout(force); }
+    withdraw,
+    async crash() {
+      if (!running() || !child.kill('SIGKILL')) throw new Error('RAM worker was not running at the crash point');
+      await closed;
+    },
+    async close() {
+      if (running() && !stopRequested) {
+        try { await withdraw(); } catch { /* Only teardown may fall back to a forced exit. */ }
+      }
+      if (running()) child.kill('SIGKILL');
+      await closed;
     },
   };
 }
@@ -120,7 +144,7 @@ export async function startRamNetwork() {
   }
 
   async function close() {
-    try { await Promise.all([worker?.stop(false), ...peers.map(peer => peer.stop(false))]); }
+    try { await Promise.all([worker?.close(), ...peers.map(peer => peer.close())]); }
     finally {
       try { await stopCoordinator(); }
       finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
@@ -138,7 +162,7 @@ export async function startRamNetwork() {
     }
     async function listen() {
       const cfg = loadConfig(env);
-      db = openDb(cfg.dbPath);
+      db = openDb(env.GW_DB_PATH); // The same private temp DB across coordinator restarts.
       server = createServer({ db, cfg, env });
       await once(server.listen(port, '127.0.0.1'), 'listening');
       port = server.address().port;
@@ -177,7 +201,11 @@ export async function startRamNetwork() {
         return db.prepare('SELECT status FROM ram_allocations WHERE allocation_id=?').get(id)?.status;
       },
       async crashWorker() {
-        await worker.stop(true);
+        await worker.crash();
+        worker = undefined;
+      },
+      async withdrawWorker() {
+        await worker.withdraw();
         worker = undefined;
       },
       async restartCoordinator() {
