@@ -56,16 +56,20 @@ Each integrity field is SHA-256 of raw bytes, encoded as 64 lowercase hex charac
 
 `await client.bindCheckpoint({...lease,computeJobId,requestId?})` sends a signed `POST /api/ram/v1/request/:keyId` with `{op:'bindCheckpoint',jobId,requestId,allocationId,bootId,leaseVersion,computeJobId}` and no payload. The client supplies its configured RAM namespace (`jobId`) and generates `requestId` if omitted. Success returns `{bound:true,computeJobId}` with no payload.
 
-Only the operator-provisioned principal in the authorized RAM namespace can bind a live, dedicated allocation. The binding is exclusive to the specified compute job. Its requester must match the principal, and the job must be an unstarted `sha256_iter` with exactly one unit and one replica.
+Only the operator-provisioned principal in the authorized RAM namespace can bind a live allocation. A new binding requires an unused allocation of at least 256 bytes on a provider with fresh telemetry, no pressure and no outstanding command. The allocation is dedicated exclusively to that job. Replaying the same binding receipt does not reset progress.
 
-Compute workers opt in with `--ram-checkpoints`. Both operations use signed `POST /api/ram/v1/worker/:workerId/checkpoint` and require the signing worker to hold the active task lease for the specified `attempt`.
+The job requester must match the principal. Bind before the first attempt, while the job is queued and its only task is pending and unassigned. Eligible jobs use `sha256_iter` in category `compute` or `hash`, with one unit, one replica and 2–5,000,000 iterations.
+
+Compute workers opt in with `--ram-checkpoints`. Both operations use signed `POST /api/ram/v1/worker/:workerId/checkpoint`. The signing worker must be online, distinct from the bound RAM provider and hold the active task lease for the specified positive `attempt`.
 
 | Request header | Request payload | Result and response payload |
 |---|---|---|
 | `{op:'checkpointSave',taskId,attempt,progress}` | Exactly 32 raw bytes | `{saved:true,progress}` with no payload |
 | `{op:'checkpointLoad',taskId,attempt}` | None | `{loaded:true,progress}` with exactly 32 raw bytes, or `{loaded:false}` with no payload |
 
-Checkpoints are volatile. If a checkpoint is missing or unavailable, the worker recomputes from the start.
+Each save must advance `progress` beyond the last confirmed value and satisfy `0 < progress < iterations`. The coordinator wraps the 32-byte state in a 65-byte object (version byte, 32-byte scope hash, state). SQLite stores metadata and the envelope digest, never the resumable state.
+
+A load can restore only a checkpoint from an earlier attempt. The coordinator verifies the bound lease, object generation, digest and scope before returning state. Checkpoints are volatile. If a checkpoint is missing, invalid or unavailable, the worker recomputes from the start.
 
 ## Engine and relay
 
@@ -78,9 +82,18 @@ Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise the IPC h
 - result request **and IPC reply** `{bootId,commandId,ok,result?,code?,error?,telemetry}` plus optional get bytes. HTTP acknowledgement `{ok:true,result:{accepted:true}}`.
 - bye: on shutdown after hello, send signed `POST /api/ram/v1/worker/:workerId/bye` with `{bootId}` → `{ok:true,result:{accepted:true}}`. Retire only the matching boot and its allocations.
 
-Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. M5 adds the optional signed telemetry field `hostHeadroomBytes`. Refresh after every mutation including writes and releases.
+Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases.
 
-Only signed hello, poll and result reports require `telemetry.reportSeq`. The relay adds this positive safe integer, strictly increasing across reports within a boot; raw Rust IPC needs no sequence. Order reports by sequence, allowing equal `sampledAt` timestamps. Require receipt freshness separately: no placement 25 seconds after the last accepted report.
+Signed hello, poll and result reports carry these additional `telemetry` fields. Raw Rust IPC does not require them:
+
+- `reportSeq` (required): a positive safe integer added by the relay, strictly increasing across reports within a boot.
+- `hostHeadroomBytes` (optional, M5): host memory headroom in bytes.
+- `runnerBytes`: the worker's memory budget for the compute runner, zero in RAM-only mode.
+- `maxRamBytes`: the local owner's total cap on the combined working sets and shared RAM.
+
+`runnerBytes` and `maxRamBytes` are worker policy limits, distinct from physical memory measurements such as `totalBytes` and `availableBytes`. Mixed compute requires positive `runnerBytes` and a valid owner policy for `maxRamBytes`.
+
+Order reports by sequence, allowing equal `sampledAt` timestamps. Require receipt freshness separately: no placement 25 seconds after the last accepted report.
 
 Under pressure or probe failure, `contributableBytes` is zero. Live reservations may remain even if `capacityBytes` falls to zero. Block new reservations and writes; allow cleanup, including delete and release. Exhausted lease slots independently force a zero offer even with free memory. Fail closed on engine death, invalid frames or uncertain state.
 
