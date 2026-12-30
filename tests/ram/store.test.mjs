@@ -100,8 +100,7 @@ test('object generations, read ranges and usage change only with validated worke
     totalBytes: 16, offset: 0, chunkOffset: 0, chunkSha256: objectSha256, uploadSha256: objectSha256 };
   const create = begin(write, 'alice', 16);
   const meta = { objectId: 'o', generation: 1, sizeBytes: 16, objectSha256 };
-  const t1 = sample(80, { usedBytes: 16 });
-  const outcome = complete(store, create, { ...meta, published: true }, t1);
+  const outcome = complete(store, create, { ...meta, published: true }, sample(80, { usedBytes: 16 }));
   assert.equal(db.prepare('SELECT object_sha256 FROM ram_objects').get().object_sha256, objectSha256);
   assert.deepEqual(begin(write, 'alice', 16).outcome, outcome);
   const get = { ...ref, op: 'get', requestId: 'read', generation: 1, offset: 7, length: 9 };
@@ -110,11 +109,11 @@ test('object generations, read ranges and usage change only with validated worke
   const read = begin(get);
   const bytes = data.subarray(get.offset);
   const result = { ...meta, offset: get.offset, length: get.length, chunkSha256: sha256(bytes) };
-  assert.throws(() => complete(store, read, result, t1, bytes.subarray(1)), { code: 'INVALID' });
-  assert.throws(() => complete(store, read, { ...result, offset: 0 }, t1, bytes), { code: 'INVALID' });
-  assert.throws(() => complete(store, read, result, t1, Buffer.alloc(bytes.length)), { code: 'INVALID' });
+  assert.throws(() => complete(store, read, result, sample(80, { usedBytes: 16 }), bytes.subarray(1)), { code: 'INVALID' });
+  assert.throws(() => complete(store, read, { ...result, offset: 0 }, sample(80, { usedBytes: 16 }), bytes), { code: 'INVALID' });
+  assert.throws(() => complete(store, read, result, sample(80, { usedBytes: 16 }), Buffer.alloc(bytes.length)), { code: 'INVALID' });
   assert.equal(allocation().read_bytes, 0);
-  complete(store, read, result, t1, bytes);
+  complete(store, read, result, sample(80, { usedBytes: 16 }), bytes);
   assert.equal(allocation().written_bytes, 16);
   assert.equal(allocation().read_bytes, 9);
   const del = begin({ ...ref, op: 'delete', requestId: 'del', generation: 1 });
