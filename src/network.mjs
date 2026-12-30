@@ -369,7 +369,9 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
       )
       .all();
     const active = Number(db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE worker_id = ? AND status = 'leased'`).get(workerId).c);
+    const bindings = checkpointBindings(db);
     let chosen = null;
+    let binding;
     for (const t of candidates) {
       const job = { category: t.category, hardware: t.job_hardware };
       if (!workerFits(fresh, job, JSON.parse(t.job_spec))) continue;
@@ -379,14 +381,16 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
         `SELECT 1 FROM tasks WHERE job_id = ? AND unit = ? AND worker_id = ? AND status IN ('leased','completed')`
       ).get(t.job_id, t.unit, workerId);
       if (sameUnit) continue;
+      binding = bindings?.get(t.job_id);
+      if (binding && (opts.ramCheckpoints !== true || !checkpointWorker(binding, workerId, opts))) continue;
       chosen = t;
       break;
     }
     if (!chosen) return null;
 
-    db.prepare(
-      `UPDATE tasks SET status = 'leased', worker_id = ?, attempts = attempts + 1, lease_expires = ? WHERE id = ?`
-    ).run(workerId, now + cfg.leaseSeconds * 1000, chosen.id);
+    const { attempts } = db.prepare(
+      `UPDATE tasks SET status = 'leased', worker_id = ?, attempts = attempts + 1, lease_expires = ? WHERE id = ? RETURNING attempts`
+    ).get(workerId, now + cfg.leaseSeconds * 1000, chosen.id);
     db.prepare(`UPDATE jobs SET status = 'running' WHERE id = ? AND status = 'queued'`).run(chosen.job_id);
     db.prepare('UPDATE workers SET last_seen = ? WHERE id = ?').run(now, workerId);
     return {
@@ -397,7 +401,8 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
         replica: chosen.replica,
         tiebreak: !!chosen.tiebreak,
         category: chosen.category,
-        attempts: chosen.attempts + 1,
+        attempts,
+        ...(binding && { ramCheckpoint: true, attempt: attempts }),
       },
       job: {
         category: chosen.category,
@@ -414,6 +419,36 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
 // ---------------------------------------------------------------------------
 // Results, failures, verification, settlement
 // ---------------------------------------------------------------------------
+
+// The optional binding, not a still-live allocation, opts the job into fenced
+// compute. A replacement can recompute even when the provider has lost state.
+function checkpointBindings(db) {
+  if (!db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ram_checkpoint_bindings'`).get()) return null;
+  return db.prepare('SELECT worker_id FROM ram_checkpoint_bindings WHERE job_id = ?');
+}
+
+function checkpointWorker(binding, workerId, opts) {
+  return opts.signedRamTls === true && opts.worker?.id === workerId && workerId !== binding.worker_id;
+}
+
+function taskForReport(db, workerId, taskId, now, opts, completion) {
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  if (!task) throw bad('Unknown task', 'NOT_FOUND');
+  if (task.worker_id !== workerId) throw bad('Task is not leased to this worker', 'CONFLICT');
+  const binding = checkpointBindings(db)?.get(task.job_id);
+  if (binding) {
+    if (!checkpointWorker(binding, workerId, opts)) throw bad('Signed HTTPS worker required', 'UNAUTHORIZED');
+    if (!Number.isSafeInteger(opts.attempt) || opts.attempt !== task.attempts || !(task.lease_expires > now)) {
+      throw bad('Task attempt is stale or expired', 'CONFLICT');
+    }
+    // A fresh signed retry after a lost response may only acknowledge the same result.
+    if (task.status === 'completed' && completion?.result !== undefined &&
+        (completion.hash === undefined || completion.hash === task.result_hash) &&
+        resultHash(completion.result) === task.result_hash) return task;
+  }
+  if (task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+  return task;
+}
 
 // Server-side oracle: for deterministic built-in ops the coordinator recomputes
 // the result itself. A worker cannot pass by returning a wrong value.
@@ -432,11 +467,10 @@ function verifyDeterministic(category, spec, submitted) {
 }
 
 export function completeTask(db, workerId, token, taskId, payload, cfg, now = Date.now(), opts = {}) {
-  const worker = authWorker(db, workerId, token, cfg, opts, now);
+  authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-    if (!task) throw bad('Unknown task', 'NOT_FOUND');
-    if (task.worker_id !== workerId || task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+    const task = taskForReport(db, workerId, taskId, now, opts, payload);
+    if (task.status === 'completed') return { accepted: true, hash: task.result_hash };
     // Task integrity: the input must match the hash recorded at submission.
     const computedHash = createHash('sha256').update(task.input).digest('hex');
     if (task.input_hash && computedHash !== task.input_hash) throw bad('Task input integrity check failed', 'CONFLICT');
@@ -472,9 +506,7 @@ export function completeTask(db, workerId, token, taskId, payload, cfg, now = Da
 export function failTask(db, workerId, token, taskId, reason, cfg, now = Date.now(), opts = {}) {
   authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-    if (!task) throw bad('Unknown task', 'NOT_FOUND');
-    if (task.worker_id !== workerId || task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+    const task = taskForReport(db, workerId, taskId, now, opts);
     db.prepare(`UPDATE tasks SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`)
       .run(String(reason || 'Worker reported failure').slice(0, 300), now, taskId);
     penalizeWorker(db, workerId, 0.9);
