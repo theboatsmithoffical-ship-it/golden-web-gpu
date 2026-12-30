@@ -49,6 +49,7 @@ fn cgroup_limits(sample: &mut Sample, read: &Reader<'_>) -> Option<()> {
     };
     let v2 = memory.is_none();
     let mounts = read("/proc/self/mountinfo").ok()?;
+    let mut matched = false;
     for line in mounts.lines() {
         let (left, right) = line.split_once(" - ")?;
         let mut fs = right.split_whitespace();
@@ -76,7 +77,8 @@ fn cgroup_limits(sample: &mut Sample, read: &Reader<'_>) -> Option<()> {
         if !suffix.is_empty() && !suffix.starts_with('/') {
             continue;
         }
-        // A child can be unlimited even when its parent has very little space.
+        // A subtree bind can hide constrained ancestors visible through another
+        // mount. Check every mapping; admission takes the minimum across pools.
         suffix = suffix.trim_end_matches('/');
         loop {
             let dir = format!("{mount}{suffix}");
@@ -86,12 +88,13 @@ fn cgroup_limits(sample: &mut Sample, read: &Reader<'_>) -> Option<()> {
                 v1_limit(sample, read, &dir)?;
             }
             if suffix.is_empty() {
-                return Some(());
+                break;
             }
             suffix = suffix.rsplit_once('/')?.0;
         }
+        matched = true;
     }
-    None
+    matched.then_some(())
 }
 
 fn number(value: &str) -> Option<u64> {
