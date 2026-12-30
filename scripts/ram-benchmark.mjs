@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import os from 'node:os';
 import { parseArgs } from 'node:util';
 import { check, clientHelp, integer, payload, reportError, withRamClient, withRamObject } from './ram-client-config.mjs';
@@ -18,6 +19,7 @@ function summarize(samples, bytes = 0) {
 
 async function measure(client, bytes, warmups, runs) {
   const input = payload(bytes);
+  const expectedHash = hash('sha256', input);
   function copy() {
     const start = performance.now();
     const output = Buffer.from(input);
@@ -30,7 +32,7 @@ async function measure(client, bytes, warmups, runs) {
       const { generation } = await time('create', () => client.create({ ...object, generation: 0 }, input));
       const current = { ...object, generation };
       const output = await time('get', () => client.get({ ...current, offset: 0, length: bytes }));
-      check(input.equals(output), 'HTTPS read mismatch');
+      check(input.equals(output) && hash('sha256', output) === expectedHash, 'HTTPS read mismatch');
       await time('delete', () => client.delete(current));
     });
   }
@@ -84,7 +86,7 @@ Outputs JSON lines: methodology, then local copy and sequential HTTPS statistics
       topology, warmups, runs, sizesBytes, node: process.version, os: `${os.type()} ${os.release()} ${os.arch()}`,
       requester: { cpu: cpus[0]?.model, logicalCpus: cpus.length, ramBytes: os.totalmem() },
       methodology: 'Fixed SHAKE256 payload; Buffer.from copy, then one HTTPS client, sequential fresh lease/object per run. ' +
-        'Operation latency excludes byte comparison. Nearest-rank p95; useful MiB/s = total payload MiB / summed operation seconds. ' +
+        'Operation latency excludes byte and SHA-256 checks. Nearest-rank p95; useful MiB/s = total payload MiB / summed operation seconds. ' +
         'Requester CPU snapshots are cumulative microseconds; RSS is instantaneous.',
     }));
     for (const bytes of sizesBytes) console.log(JSON.stringify(await measure(client, bytes, warmups, runs)));
