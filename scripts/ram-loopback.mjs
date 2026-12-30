@@ -41,25 +41,38 @@ function startNode(args, env, provider = false) {
   const child = spawn(process.execPath, args, {
     cwd: root, windowsHide: true,
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...env },
-    stdio: provider ? ['ignore', 'pipe', 'ignore'] : ['ignore', 'inherit', 'inherit'],
+    stdio: provider ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'inherit', 'inherit'],
   });
+  child.stderr?.resume(); // Drain provider diagnostics without printing credentials or paths.
   const done = new Promise(resolve => {
     let failed = false;
     child.on('error', () => { failed = true; });
     child.once('close', code => resolve(failed ? -1 : code));
   });
   async function stop() {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    child.kill('SIGTERM');
-    const force = setTimeout(() => child.kill('SIGKILL'), 4_000);
-    try { await bounded(done, 8_000, 'Child shutdown'); }
-    finally { clearTimeout(force); }
+    // SIGTERM is forceful on Windows. Let the worker stop its engine and sign bye first.
+    const terminate = () => child.kill('SIGTERM');
+    let grace, force;
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      if (provider && child.connected) {
+        child.send({ type: 'gw-ram-stop' }, err => { if (err) terminate(); });
+        grace = setTimeout(terminate, 4_000);
+      } else terminate();
+      force = setTimeout(() => child.kill('SIGKILL'), 6_000);
+    }
+    try {
+      const code = await bounded(done, 8_000, 'Child shutdown');
+      if (provider && code !== 0) throw new LoopbackError('Provider did not exit cleanly');
+    } finally {
+      clearTimeout(grace);
+      clearTimeout(force);
+    }
   }
   return { stdout: child.stdout, done, stop };
 }
 
 function checkProvider(db, workerId, phase, cap) {
-  const row = db.prepare('SELECT worker_id, telemetry FROM ram_providers WHERE worker_id = ?').get(workerId);
+  const row = db.prepare('SELECT worker_id, telemetry FROM ram_providers WHERE worker_id = ? AND active = 1').get(workerId);
   if (!row) throw new LoopbackError('Missing provider report');
   const { capacityBytes, contributableBytes, reservedBytes, usedBytes, stagedBytes, pressure } = JSON.parse(row.telemetry);
   const counters = { capacityBytes, contributableBytes, reservedBytes, usedBytes, stagedBytes };
@@ -88,16 +101,16 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
   }), { flag: 'wx', mode: 0o600 });
 
   const env = {
-    GW_HOST: host, GW_PORT: '0', GW_DB: ':memory:', GW_RAM_ENABLED: '1', GW_RAM_REQUESTERS: requesters,
+    HOST: host, PORT: '0', GW_DB_PATH: ':memory:', GW_RAM_ENABLED: '1', GW_RAM_REQUESTERS: requesters,
     GW_TLS_CERT: tls.certPath, GW_TLS_KEY: tls.keyPath,
   };
   const cfg = loadConfig(env);
-  const db = openDb(cfg.dbPath);
+  const db = openDb(':memory:');
   const interrupted = Promise.withResolvers();
   const interrupt = () => interrupted.reject(new LoopbackError('Interrupted'));
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
-  let server, worker, requester;
+  let server, worker, requester, workerId;
   try {
     server = createServer({ db, cfg, env });
     server.listen({ host, port: 0, exclusive: true });
@@ -117,7 +130,7 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
     });
     const exited = worker.done.then(() => { throw new LoopbackError('RAM worker exited unexpectedly. Check engine and owner limits.'); });
     const watch = (task, ms, label) => bounded(Promise.race([task, exited, interrupted.promise]), ms, label);
-    const workerId = await watch(ready.promise, 45_000, 'Provider startup');
+    workerId = await watch(ready.promise, 45_000, 'Provider startup');
     const clientEnv = {
       GW_COORDINATOR: coordinator, GW_TLS_CA: tls.caPath, GW_RAM_KEY_ID: keyId,
       GW_RAM_PRIVATE_KEY: pem, GW_RAM_JOB_ID: jobId, GW_RAM_WORKER_ID: workerId,
@@ -135,15 +148,24 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
   } finally {
     // Keep the coordinator up while the provider stops its engine and sends bye.
     const stopped = await Promise.allSettled([requester?.stop(), worker?.stop()]);
-    if (server) {
-      const closed = new Promise(resolve => server.close(resolve));
-      server.closeAllConnections();
-      await closed;
+    try {
+      // The store retires every provider on close, so check the signed bye before that.
+      if (workerId) {
+        const row = db.prepare('SELECT active FROM ram_providers WHERE worker_id = ?').get(workerId);
+        if (row && row.active !== 0) throw new LoopbackError('Provider still active after shutdown');
+        console.log(JSON.stringify({ topology: 'loopback', phase: 'retired', workerId, active: false }));
+      }
+      if (stopped.some(result => result.status === 'rejected')) throw new LoopbackError('Child shutdown failed');
+    } finally {
+      if (server) {
+        const closed = new Promise(resolve => server.close(resolve));
+        server.closeAllConnections();
+        await closed;
+      }
+      db.close();
+      process.off('SIGINT', interrupt);
+      process.off('SIGTERM', interrupt);
     }
-    db.close();
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', interrupt);
-    if (stopped.some(result => result.status === 'rejected')) throw new LoopbackError('Child shutdown failed');
   }
 }
 
@@ -160,7 +182,12 @@ async function main() {
   if (!/^\d+$/.test(mb) || !Number.isSafeInteger(Number(mb) * 1024 ** 2) || Number(mb) < 1) {
     throw new LoopbackError('--ram-mb must be a positive integer MiB limit');
   }
-  const ownerArgs = limits.flatMap(key => setting(key) === undefined ? [] : [`--${key}`, setting(key)]);
+  const ownerArgs = limits.flatMap(key => {
+    const value = setting(key);
+    if (value === undefined) return [];
+    if (!/^\d+$/.test(value)) throw new LoopbackError(`--${key} requires an integer`);
+    return [`--${key}`, value];
+  });
   if (/^(1|true|yes|on)$/i.test(process.env.GW_TLS_INSECURE?.trim()) ||
       /^(0|false)$/i.test(process.env.NODE_TLS_REJECT_UNAUTHORIZED?.trim())) {
     throw new LoopbackError('RAM requires verified TLS');
