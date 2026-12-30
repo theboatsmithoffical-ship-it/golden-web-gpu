@@ -17,6 +17,24 @@ node src/worker.mjs --coordinator http://localhost:3000 --cpu-pct 50 --max-concu
 npm test
 ```
 
+## RAM objects: local quick start
+
+RAM sharing is **off by default**. A lease reserves a byte budget for volatile objects, not OS memory or swap. Committed bytes and staged writes share that budget. Release, expiry or worker shutdown discards the data.
+
+Install Rust/Cargo and OpenSSL. The loopback demo starts its own verified HTTPS coordinator and RAM-only worker on this machine (default cap: 32 MiB), checks readback and verifies cleanup.
+
+```bash
+npm run ram:build
+npm run ram:test
+node scripts/ram-loopback.mjs
+# Optional local benchmark (sizes in bytes)
+node scripts/ram-loopback.mjs --benchmark --warmups 1 --runs 5 --sizes 65536,1048576
+```
+
+For [manual or two-host setup](docs/ram/TESTING.md), providers opt in with `--ram` and a positive `--ram-mb` cap. RAM requires verified HTTPS from enrollment onward. Operators authorize requester keys for specific RAM job IDs, independently of compute jobs.
+
+[Architecture](docs/ram/ARCHITECTURE.md) · [Memory model](docs/ram/MEMORY_MODEL.md) · [Protocol](docs/ram/PROTOCOL.md) · [Security](docs/ram/SECURITY.md) · [Recovery](docs/ram/RECOVERY.md) · [Plan](docs/ram/PLAN.md) · [Baseline audit](docs/ram/AUDIT.md)
+
 ## Worker identities
 
 Registration creates an Ed25519 keypair. The server stores the public key and returns the private key once. The worker signs heartbeats, claims, results, failures and status updates. Token auth still works during migration.
