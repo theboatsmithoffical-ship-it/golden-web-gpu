@@ -78,6 +78,10 @@ function sample(t, now, previous) {
   if (Object.hasOwn(t, 'hostHeadroomBytes')) {
     stored.hostHeadroomBytes = t.pressure ? 0 : t.hostHeadroomBytes;
   }
+  if (Object.hasOwn(t, 'runnerBytes')) {
+    stored.runnerBytes = t.runnerBytes;
+    stored.maxRamBytes = t.maxRamBytes;
+  }
   return JSON.stringify(stored);
 }
 
