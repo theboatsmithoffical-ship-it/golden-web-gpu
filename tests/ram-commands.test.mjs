@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { validId, validateCommand, validateTelemetry } from '../src/ram/commands.mjs';
 
 const invalid = { name: 'Error', code: 'INVALID', status: 400 };
@@ -27,9 +28,13 @@ test('RAM non-upload commands reject payloads and enforce lease and generation b
   for (const header of [
     reserve, { ...reserve, workerId: 'worker' }, { ...lease, op: 'renew', ttlMs: 300_000 },
     { ...lease, op: 'release' }, { ...object, op: 'metadata' }, { ...object, op: 'delete', generation: 1 },
+    { ...object, op: 'get', generation: 1, offset: 0, length: 1 },
   ]) {
     assert.equal(validateCommand(header), header);
     assert.throws(() => validateCommand(header, Buffer.alloc(1)), invalid);
+    for (const key of ['chunkSha256', 'uploadSha256']) {
+      assert.throws(() => validateCommand({ ...header, [key]: '0'.repeat(64) }), invalid);
+    }
   }
   for (const header of [
     { ...reserve, bytes: 0 }, { ...reserve, ttlMs: 999 }, { ...lease, op: 'renew', ttlMs: 300_001 },
@@ -46,20 +51,53 @@ test('RAM reads fit both the chunk limit and the remaining object space', () => 
   assert.throws(() => validateCommand({ ...get, length: 0 }), invalid);
 });
 
-test('RAM upload chunks must fit the declared upload and destination object', () => {
-  const put = { ...object, op: 'put', generation: 1, uploadId: 'u', totalBytes: 4, offset: 0, chunkOffset: 2 };
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const payload = Buffer.from([0xff, 0, 0x80, 1]);
+const tail = payload.subarray(2);
+const put = {
+  ...object, op: 'put', generation: 1, uploadId: 'u', totalBytes: payload.length, offset: 0,
+  chunkOffset: 2, chunkSha256: sha256(tail), uploadSha256: sha256(payload),
+};
+
+test('RAM uploads require both lowercase SHA-256 digests and verify each chunk independently', () => {
+  const head = payload.subarray(0, 2);
+  const first = { ...put, requestId: 'first', chunkOffset: 0, chunkSha256: sha256(head) };
+  assert.equal(validateCommand(first, head), first);
+  assert.equal(validateCommand(put, tail), put);
+  assert.throws(() => validateCommand(put, head), invalid);
+  for (const key of ['chunkSha256', 'uploadSha256']) {
+    const missing = { ...put };
+    delete missing[key];
+    assert.throws(() => validateCommand(missing, tail), invalid);
+    for (const value of [null, [put[key]], put[key].toUpperCase(), 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65)]) {
+      assert.throws(() => validateCommand({ ...put, [key]: value }, tail), invalid);
+    }
+  }
+});
+
+test('RAM single-chunk writes verify the entire upload, including patches at nonzero offsets', () => {
+  const single = { ...put, chunkOffset: 0, chunkSha256: put.uploadSha256 };
+  for (const header of [single, { ...single, op: 'create', generation: 0 }, { ...single, op: 'patch', offset: 9 }]) {
+    assert.equal(validateCommand(header, payload), header);
+    assert.throws(() => validateCommand(header, Buffer.alloc(payload.length)), invalid);
+    assert.throws(() => validateCommand({ ...header, uploadSha256: put.chunkSha256 }, payload), invalid);
+  }
+});
+
+test('RAM upload chunks must fit the declared upload and destination object before digest checks', () => {
   const patch = { ...put, op: 'patch', offset: 67_108_860 };
-  const bytes = Buffer.alloc(2);
   for (const header of [put, { ...put, op: 'create', generation: 0 }, patch]) {
-    assert.equal(validateCommand(header, bytes), header);
+    assert.equal(validateCommand(header, tail), header);
     assert.throws(() => validateCommand(header), invalid);
   }
   for (const changes of [
     { op: 'create' }, { generation: 0 }, { uploadId: '' }, { offset: 1 },
     { chunkOffset: 3 }, { chunkOffset: -1 }, { totalBytes: 3.5 },
-  ]) assert.throws(() => validateCommand({ ...put, ...changes }, bytes), invalid);
-  assert.throws(() => validateCommand({ ...patch, offset: Number.MAX_SAFE_INTEGER }, bytes), tooLarge);
-  assert.throws(() => validateCommand({ ...put, totalBytes: 67_108_865 }, bytes), tooLarge);
+  ]) assert.throws(() => validateCommand({ ...put, ...changes }, tail), invalid);
+  assert.throws(() => validateCommand({ ...put, chunkOffset: 3, chunkSha256: null }, tail),
+    { ...invalid, message: 'Chunk exceeds upload size' });
+  assert.throws(() => validateCommand({ ...patch, offset: Number.MAX_SAFE_INTEGER }, tail), tooLarge);
+  assert.throws(() => validateCommand({ ...put, totalBytes: 67_108_865, uploadSha256: null }, tail), tooLarge);
   assert.throws(() => validateCommand({ ...put, totalBytes: 67_108_864 }, Buffer.alloc(262_145)), tooLarge);
 });
 
