@@ -9,7 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import { runOp } from '../../src/jobs.mjs';
 import { balance, TREASURY } from '../../src/ledger.mjs';
 import { getJob, recoverSettlements, sweep, workerSignatureMessage } from '../../src/network.mjs';
@@ -161,7 +160,7 @@ async function fault(net, lease, b, mode) {
     assert.equal(net.allocationStatus(lease.allocationId), 'lost');
     assert.notEqual(net.db.prepare('SELECT boot_id FROM ram_providers WHERE worker_id=?').get(net.workerId).boot_id, b.boot_id);
   } else if (mode === 'released') {
-    await net.client.release(lease);
+    assert.deepEqual(await net.client.release(lease), { released: true });
     assert.equal(net.allocationStatus(lease.allocationId), 'released');
   } else if (mode === 'corrupt') {
     const changed = (b.digest[0] === '0' ? '1' : '0') + b.digest.slice(1);
@@ -267,8 +266,8 @@ for (const [mode, description] of [
     assert.equal(allocation().read_bytes, 0);
     await fault(net, lease, saved, mode);
 
-    // Observe the confirmed restore at publication time even if terminal cleanup
-    // removes the binding before the CLI exits. Keep only metadata, in TEMP.
+    // Observe confirmed restores as they happen, including any transient restore
+    // on a denied path. Keep only metadata, in TEMP.
     db.exec(`CREATE TEMP TABLE restores (attempt, progress, generation, object_id);
       CREATE TEMP TRIGGER capture_restore AFTER UPDATE OF restored_attempt ON main.ram_checkpoint_bindings
       WHEN NEW.restored_attempt IS NOT NULL AND NEW.restored_attempt IS NOT OLD.restored_attempt BEGIN
@@ -303,11 +302,20 @@ for (const [mode, description] of [
     assert.equal(balance(db, `worker:${a.workerId}`), 0);
     assert.equal(balance(db, `worker:${workerId}`), 0);
 
-    // Revoked authority must not be used to release somebody else's lease.
-    if (mode === 'revoked' && net.allocationStatus(allocationId) === 'active') await client.release(lease);
-    const deadline = performance.now() + 20_000;
-    while (net.allocationStatus(allocationId) === 'active' && performance.now() < deadline) await delay(100);
+    // Compute settlement doesn't own this lease. Check the actual fault state
+    // first: a lost boot, early release or unexpected expiry must not be masked.
+    const expected = mode === 'lost' ? 'lost' : mode === 'released' ? 'released' : 'active';
+    assert.equal(net.allocationStatus(allocationId), expected);
+    if (expected === 'active') {
+      assert.ok(allocation().expires_at > Date.now());
+      assert.equal(allocation().principal, 'alice');
+      if (mode === 'revoked') assert.equal(binding().principal, 'bob');
+      assert.equal(net.telemetry().reservedBytes, lease.bytes);
+      assert.equal(net.telemetry().usedBytes, saved.size_bytes);
+      assert.deepEqual(await client.release(lease), { released: true });
+    }
     assert.equal(net.allocationStatus(allocationId), mode === 'lost' ? 'lost' : 'released');
+    assert.equal(db.prepare('SELECT 1 FROM ram_objects WHERE allocation_id=?').get(allocationId), undefined);
     assert.equal(net.telemetry().usedBytes, 0);
     assert.equal(net.telemetry().stagedBytes, 0);
     assert.equal(net.telemetry().reservedBytes, 0);
