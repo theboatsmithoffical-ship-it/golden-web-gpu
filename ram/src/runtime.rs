@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::frame::Frame;
 use crate::leases::{Identity, Leases};
-use crate::objects::{ObjectStore, Publication, Write};
+use crate::objects::{Checksum, ObjectStore, Publication, Write};
 
 pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 const MAX_RECEIPTS: usize = 512;
@@ -71,6 +71,28 @@ impl Fields {
             .and_then(|value| value.as_u64())
             .filter(|&n| n <= MAX_SAFE)
             .ok_or("INVALID")
+    }
+
+    fn checksum(&mut self, key: &str) -> Option<Checksum> {
+        fn nibble(c: u8) -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            }
+        }
+
+        let Value::String(hex) = self.0.remove(key)? else {
+            return None;
+        };
+        let mut hash = Checksum::default();
+        if hex.len() != hash.len() * 2 {
+            return None;
+        }
+        for (byte, pair) in hash.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        }
+        Some(hash)
     }
 
     fn deadline(&mut self, key: &str) -> Checked<u64> {
@@ -377,22 +399,20 @@ impl Engine {
                     total_bytes: fields.number("totalBytes")?,
                     offset: fields.number("offset")?,
                     chunk_offset: fields.number("chunkOffset")?,
+                    chunk_sha256: fields.checksum("chunkSha256"),
+                    upload_sha256: fields.checksum("uploadSha256"),
                 };
                 fields.finish()?;
+                // A malformed continuation still needs to reach the bound store
+                // so it can discard an invalid final chunk's staging.
+                if req.chunk_offset == 0
+                    && (req.chunk_sha256.is_none() || req.upload_sha256.is_none())
+                {
+                    return Err("INVALID");
+                }
                 self.admission()?;
                 let (store, quota) = self.leases.get_mut(id, now_ms)?;
-                match store.write(req, chunk, quota, now_ms)? {
-                    Publication::Pending { next_offset } => json!({
-                        "published":false, "uploadId":req.upload_id, "nextOffset":next_offset
-                    }),
-                    Publication::Published {
-                        generation,
-                        size_bytes,
-                    } => json!({
-                        "published":true, "objectId":req.object_id, "generation":generation,
-                        "sizeBytes":size_bytes
-                    }),
-                }
+                write_command(store, req, chunk, quota, now_ms)?
             }
             _ => return Err("INVALID"),
         };
@@ -408,6 +428,27 @@ impl Engine {
     }
 }
 
+fn write_command(
+    store: &mut ObjectStore,
+    req: Write<'_>,
+    chunk: &[u8],
+    quota: u64,
+    now_ms: u64,
+) -> Checked<Value> {
+    Ok(match store.write(req, chunk, quota, now_ms)? {
+        Publication::Pending { next_offset } => json!({
+            "published":false, "uploadId":req.upload_id, "nextOffset":next_offset
+        }),
+        Publication::Published {
+            generation,
+            size_bytes,
+        } => json!({
+            "published":true, "objectId":req.object_id, "generation":generation,
+            "sizeBytes":size_bytes, "objectSha256":format!("{:x}", store.object_sha256(req.object_id)?)
+        }),
+    })
+}
+
 fn object_command(store: &mut ObjectStore, object_id: &str, op: &str, mut fields: Fields) -> Reply {
     if op == "delete" {
         let generation = fields.number("generation")?;
@@ -416,7 +457,10 @@ fn object_command(store: &mut ObjectStore, object_id: &str, op: &str, mut fields
         return Ok((json!({"deleted":true}), Vec::new()));
     }
     let (generation, size_bytes) = store.metadata(object_id)?;
-    let mut result = json!({"objectId":object_id, "generation":generation, "sizeBytes":size_bytes});
+    let mut result = json!({
+        "objectId":object_id, "generation":generation, "sizeBytes":size_bytes,
+        "objectSha256":format!("{:x}", store.object_sha256(object_id)?)
+    });
     if op == "metadata" {
         fields.finish()?;
         return Ok((result, Vec::new()));
@@ -428,6 +472,7 @@ fn object_command(store: &mut ObjectStore, object_id: &str, op: &str, mut fields
     let bytes = store.read(object_id, expected, offset, length)?;
     result["offset"] = offset.into();
     result["length"] = length.into();
+    result["chunkSha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
     Ok((result, bytes))
 }
 
