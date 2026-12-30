@@ -154,6 +154,42 @@ fn linux_unlimited_child_is_constrained_by_parent_high_watermark() {
 }
 
 #[test]
+fn linux_subtree_bind_cannot_hide_a_stricter_parent_in_either_mount_order() {
+    for (membership, fs) in [
+        ("0::/tenant/worker", "cgroup2 cgroup rw"),
+        ("4:memory:/tenant/worker", "cgroup cgroup rw,memory"),
+    ] {
+        let bind = format!("30 28 0:29 /tenant/worker /bind rw - {fs}");
+        let broad = format!("29 28 0:29 /tenant /cg rw - {fs}");
+        for mounts in [format!("{bind}\n{broad}"), format!("{broad}\n{bind}")] {
+            let mut files = vec![
+                ("/proc/meminfo", INFO),
+                ("/proc/self/cgroup", membership),
+                ("/proc/self/mountinfo", mounts.as_str()),
+                ("/bind/memory.max", "max"),
+                ("/bind/memory.high", "max"),
+                ("/cg/worker/memory.max", "max"),
+                ("/cg/worker/memory.high", "max"),
+                ("/bind/memory.limit_in_bytes", "2147483648"),
+                ("/bind/memory.usage_in_bytes", "0"),
+                ("/cg/worker/memory.limit_in_bytes", "2147483648"),
+                ("/cg/worker/memory.usage_in_bytes", "0"),
+                ("/cg/memory.max", "536870912"),
+                ("/cg/memory.high", "max"),
+                ("/cg/memory.limit_in_bytes", "536870912"),
+            ];
+            // A readable child alone cannot establish the parent's headroom.
+            blocked(POLICY.evaluate(linux_host(&files).unwrap(), 1, 0, 0, 0));
+            files.push(("/cg/memory.current", "268435456"));
+            files.push(("/cg/memory.usage_in_bytes", "268435456"));
+            let report = POLICY.evaluate(linux_host(&files).unwrap(), 1, 0, 0, 0);
+            assert_eq!(report.pressure_pct, 50);
+            assert_eq!(report.contributable_bytes, 124 * MIB);
+        }
+    }
+}
+
+#[test]
 fn linux_v2_finite_max_at_container_root_can_block_a_healthy_host() {
     let sample = linux_host(&[
         ("/proc/meminfo", INFO),
