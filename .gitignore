@@ -21,3 +21,4 @@ worker-creds.json
 secrets/
 tmp/
 goldenweb-tasks/
+/ram/target/
