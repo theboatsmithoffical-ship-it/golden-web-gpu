@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createHash, randomUUID, sign as signPayload } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { detectGpus, primaryGpu } from './gpu.mjs';
-import { createHostControls, runSandboxed } from './sandbox.mjs';
+import { createHostControls, dockerAvailable, runSandboxed } from './sandbox.mjs';
 import { redactString } from './redact.mjs';
 import { checkRamCredentials, readRamOptions } from './ram/provider.mjs';
 import { checkpointDeadlines, checkpointWorkerFetch, openCheckpointWorker, reportCheckpointResult } from './ram/checkpoint-worker.mjs';
@@ -70,6 +70,9 @@ export function executeAssignment(assignment, { memoryMb = 512, timeoutMs = 6000
 export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {}, ram = null, onRamReady = null, ramCheckpoints = false, ca = null }) {
   if (typeof ramCheckpoints !== 'boolean') throw new Error('Invalid RAM checkpoint opt-in');
   if (ram) memoryMb = runnerMiB(memoryMb, ram.only);
+  if (ram && !ram.only && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 0x7fffffff)) {
+    throw new Error('Invalid RAM worker task timeout');
+  }
   const signedOnly = !!ram || ramCheckpoints;
   if (signedOnly) {
     checkRamCredentials({ coordinator, workerId, privateKey }, ram ? ram.coordinator : coordinator);
@@ -203,6 +206,29 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     }
   }
 
+  async function runMixed(deadlines, execute) {
+    if (withdrawal) await withdrawal; // Resumed compute must wait for local reclamation.
+    if (stopping || !computeAllowed()) throw new Error('Host controls prevent runner launch');
+    const remaining = Math.floor(deadlines.computeBy - performance.now());
+    if (remaining < 1) throw new Error('No compute time left on task lease');
+    const release = !withdrawal && relay.tryAcquireRunner();
+    if (!withdrawal && !release) throw new Error('Insufficient local RAM for runner');
+    try {
+      return await execute(remaining);
+    } catch (err) {
+      // Unlike ordinary job errors from child.close, a sandbox timeout or OS
+      // process error can reject before exit. Abort sharing synchronously and
+      // stop claiming; the loop awaits reclamation after the failure report.
+      if (err.code || /^Task timed out after \d+ ms$/.test(err.message)) {
+        stopping = true;
+        withdrawRam();
+      }
+      throw err;
+    } finally {
+      if (!withdrawal) release();
+    }
+  }
+
   async function runLoop() {
     state.running = true;
     let lastBeat = 0;
@@ -215,6 +241,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
       if (ram) {
         await startProvider();
         if (ram.only || stopping) return state;
+        // Cache the sandbox probe before the first ordinary lease, as for checkpoints.
+        if (!checkpoints && process.env.GW_USE_DOCKER !== '0') dockerAvailable();
       }
       // A heartbeat alone cannot reactivate credentials left stopped by Ctrl+C.
       let restoreOnline = checkpoints && !ram;
@@ -237,9 +265,9 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
           }
         }
         if (stopping) break;
-        if (checkpoints && !computeAllowed()) continue;
+        if (signedOnly && !computeAllowed()) continue;
         let assignment = null;
-        const claimStarted = checkpoints && performance.now();
+        const claimStarted = signedOnly && performance.now();
         try {
           const claim = checkpoints ? { ramCheckpoints: true } : {};
           assignment = (await api('POST', `/api/workers/${workerId}/claim`, claim))?.assignment || null;
@@ -253,7 +281,13 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         const taskId = assignment.task.id;
         const checkpoint = checkpoints && assignment.task.ramCheckpoint === true;
         const attempt = assignment.task.attempt;
-        const deadlines = checkpoint && checkpointDeadlines(claimStarted, assignment.leaseSeconds, timeoutMs);
+        const deadlines = (checkpoint || ram) && checkpointDeadlines(claimStarted, assignment.leaseSeconds, timeoutMs);
+        if (ram && !checkpoint && !deadlines) {
+          state.tasksFailed++;
+          state.lastError = 'Invalid mixed worker task lease';
+          log(state.lastError);
+          continue;
+        }
         if (checkpoint && (!deadlines || typeof taskId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(taskId) ||
             !Number.isSafeInteger(attempt) || attempt < 1)) {
           // Never turn a malformed checkpoint lease into an unfenced report.
@@ -264,8 +298,10 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
         }
         let reporting = false;
         try {
-          const ordinary = (budget = timeoutMs) => executeAssignment(assignment, { memoryMb, timeoutMs: budget, env });
-          const out = checkpoint ? await checkpoints.execute(assignment, ordinary, deadlines.computeBy) : await ordinary();
+          const ordinary = budget => executeAssignment(assignment, { memoryMb, timeoutMs: budget, env });
+          const execute = budget => checkpoint ? checkpoints.execute(assignment, ordinary, deadlines.computeBy) : ordinary(budget);
+          const out = ram ? await runMixed(deadlines, execute) : await execute(timeoutMs);
+          if (ram && !checkpoint && performance.now() >= deadlines.reportBy) throw new Error('Task lease expired before result');
           const payload = checkpoint ? { result: out.result, hash: out.hash, attempt } : out;
           const send = ms => api('POST', `/api/workers/${workerId}/tasks/${taskId}/result`, payload, ms);
           reporting = true;
@@ -285,8 +321,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
           state.tasksFailed++;
           const failure = { reason: state.lastError };
           if (checkpoint) failure.attempt = attempt;
-          const left = checkpoint ? Math.floor(deadlines.reportBy - performance.now()) : undefined;
-          if (!checkpoint || left > 0) {
+          const left = deadlines ? Math.floor(deadlines.reportBy - performance.now()) : undefined;
+          if (!deadlines || left > 0) {
             try { await api('POST', `/api/workers/${workerId}/tasks/${taskId}/fail`, failure, left); } catch { /* lease will expire */ }
           }
           log(`task ${taskId} failed: ${state.lastError}`);
