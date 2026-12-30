@@ -57,6 +57,27 @@ test('RAM coordinator restart retains the write receipt but fences the acknowled
   assert.equal(net.allocationStatus(lease.allocationId), 'lost');
 });
 
+test('RAM owner stop sends signed bye and retires a live allocation before heartbeat expiry', async t => {
+  const { net, lease, read } = await published(t, 120_000);
+  const { db, workerId, client } = net;
+  const provider = db.prepare('SELECT active, fresh_until FROM ram_providers WHERE worker_id=? AND boot_id=?');
+  const before = provider.get(workerId, lease.bootId);
+  assert.equal(before.active, 1);
+
+  const start = performance.now();
+  await net.withdrawWorker();
+  // Check immediately after clean exit, while the coordinator is still serving
+  // and the last pre-stop heartbeat would still qualify the worker for placement.
+  assert.equal(net.allocationStatus(lease.allocationId), 'lost');
+  assert.equal(provider.get(workerId, lease.bootId).active, 0);
+  assert.ok(db.prepare('SELECT 1 FROM ram_retired_boots WHERE worker_id=? AND boot_id=?').get(workerId, lease.bootId));
+  assert.ok(performance.now() - start < 10_000, 'withdrawal must not wait for the 25s heartbeat timeout');
+  assert.ok(Date.now() < before.fresh_until && Date.now() < lease.expiresAt);
+  await assert.rejects(client.get(read), stale);
+  await assert.rejects(client.reserve({ workerId, bytes: 1, ttlMs: 60_000 }),
+    { code: 'UNAVAILABLE', status: 503 });
+});
+
 test('RAM worker killed after ACK reconnects with the same ID but an empty, fenced boot', async t => {
   const { net, lease, object, read } = await published(t);
   const { client, workerId } = net;
