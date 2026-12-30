@@ -1,5 +1,10 @@
 # Golden Web RAM sharing: approved plan
 
+> **Implementation status:** The [recorded validation](RESULTS.md) covers
+> measurements taken locally over loopback on Windows. The two-host and
+> cross-platform acceptance gates remain open. See the [two-host runbook](TESTING.md).
+> The rest of this document preserves the original planning baseline.
+
 **Scope extended from M4 through Milestone 7 (not yet verified).** Keep all
 M0–M4 gates. The additional targets are safe mixed compute and RAM scheduling
 (M5), opt-in recovery from volatile checkpoints (M6) and measured operating
