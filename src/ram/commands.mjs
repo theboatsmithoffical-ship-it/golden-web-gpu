@@ -121,6 +121,15 @@ export function validateTelemetry(t) {
       (!uint(t.hostHeadroomBytes) || t.hostHeadroomBytes > t.availableBytes)) {
     invalid('Invalid hostHeadroomBytes');
   }
+  // Raw engine samples have neither limit. The signing worker supplies the
+  // pair together, with a zero runner budget reserved for RAM-only mode.
+  const hasRunner = Object.hasOwn(t, 'runnerBytes');
+  const hasMax = Object.hasOwn(t, 'maxRamBytes');
+  if (hasRunner || hasMax) {
+    if (!hasRunner || !uint(t.runnerBytes)) invalid('Invalid runnerBytes');
+    if (!hasMax || !positive(t.maxRamBytes)) invalid('Invalid maxRamBytes');
+    if (t.runnerBytes > t.maxRamBytes) invalid('Runner exceeds owner RAM budget');
+  }
   // A failed probe can drop capacity below live reservations until cleanup.
   // Outside pressure a negative remainder rejects even a zero contribution.
   const remaining = t.pressure ? 0 : Math.min(t.capacityBytes - t.reservedBytes, t.availableBytes);
