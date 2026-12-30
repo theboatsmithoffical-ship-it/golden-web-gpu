@@ -69,3 +69,36 @@ a persistent connection measured a median application RTT of **0.124 ms**
 bandwidth was unmeasured.
 
 [Scheduling](SCHEDULING.md) · [Checkpoints](CHECKPOINTS.md) · [Stress](STRESS.md) · [Operations](OPERATIONS.md)
+
+## M7 — integrated Windows loopback results
+
+At `13eebf4`, **244/244 tests passed** with no skips. The run used Node v24.24.0,
+offline Cargo, the local debug Rust engine and verified HTTPS with fresh certificates.
+
+- `npm run ram:check`: formatting, strict Clippy and build passed; 54/54 Rust
+  and 52/52 RAM integration tests passed. With an 80 MiB signed owner limit,
+  a 64 MiB runner left exactly 16 MiB for sharing in either admission order.
+  All six M6 recovery scenarios passed with one 85/15 settlement each.
+- `npm test`: 138/138 passed. `npm run secret-scan`: no potential secrets found.
+- `node scripts/ram-stress.mjs --cycles 12 --crashes 2`: 12/12 cycles in 23.625 s
+  overall, zero failures. The 28 allocations ended in 25 releases, two crash
+  losses and one expiry. Replacement reads of fresh data took 312.25 and 303.18 ms
+  from crash. The run confirmed 338 operations, 12,599,752 written bytes and
+  89 verified reads (18,894,932 bytes). All 12 abandoned uploads were reclaimed.
+  All 17 zero-accounting checks passed; final byte counters, active ledger counts
+  and extra direct child handles were zero. Both network and pressure probe closed.
+
+At `a98a998`, `node scripts/ram-pair-benchmark.mjs` used the same debug engine
+and two requesters pinned to distinct providers. Each mode excluded one warmup,
+then verified five pairs (10 cycles) and both providers' cleanup. Each client
+wrote and read 1 MiB per pair. At five samples, p95 and p99 both select the maximum.
+
+| Mode | Median pair (ms) | p95 / p99 (ms) | Useful MiB/s |
+| --- | ---: | ---: | ---: |
+| Sequential | 1,908.83 | 2,139.87 | 2.048 |
+| Parallel | 1,109.65 | 1,227.79 | 3.523 |
+
+See the earlier [instrumented benchmark at `a8eb8f5`](BENCHMARKS.md) and
+[initial stress run at `0372866`](STRESS.md). These short single-host runs do
+not establish sustained performance or physical link bandwidth. The [two-host
+demo, remote benchmark and owner-stop checks](TESTING.md) remain unrun.
