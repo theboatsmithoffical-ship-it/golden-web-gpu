@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, hash, randomBytes } from 'node:crypto';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import { Readable, Writable } from 'node:stream';
@@ -10,6 +10,7 @@ import { decodeFrame, encodeFrame, MAX_CHUNK } from '../src/ram/wire.mjs';
 
 const ref = { allocationId: 'a', bootId: 'b', leaseVersion: 2, objectId: 'obj', generation: 7 };
 const unavailable = { code: 'UNAVAILABLE', status: 503 };
+const digest = bytes => hash('sha256', bytes, 'hex');
 
 // Substitute only the HTTP exchange: observe the exact frames and nonces the
 // real transport sends, and feed back even deliberately inconsistent replies.
@@ -39,9 +40,13 @@ function requester(t, reply) {
 }
 
 function readPart(source, { offset, length }) {
+  const bytes = source.subarray(offset, offset + length);
   return {
-    result: { objectId: ref.objectId, generation: ref.generation, sizeBytes: source.length, offset, length },
-    bytes: source.subarray(offset, offset + length),
+    result: {
+      objectId: ref.objectId, generation: ref.generation, sizeBytes: source.length, offset, length,
+      objectSha256: digest(source), chunkSha256: digest(bytes),
+    },
+    bytes,
   };
 }
 
@@ -72,21 +77,61 @@ test('get treats a first chunk contradicting its own size as a malformed reply',
   await assert.rejects(client.get({ ...ref, offset: 0, length: source.length }), unavailable);
 });
 
-for (const field of ['generation', 'sizeBytes', 'offset']) {
+for (const field of ['generation', 'sizeBytes', 'offset', 'objectSha256']) {
   test(`get rejects a changed ${field} on the second chunk`, async t => {
     const source = Buffer.alloc(MAX_CHUNK + 2);
     const { client } = requester(t, h => {
       const part = readPart(source, h);
-      if (h.offset === MAX_CHUNK) part.result[field]++;
+      if (h.offset === MAX_CHUNK) {
+        if (field === 'objectSha256') part.result.objectSha256 = '0'.repeat(64);
+        else part.result[field]++;
+      }
       return part;
     });
     await assert.rejects(client.get({ ...ref, offset: 0, length: MAX_CHUNK + 1 }), unavailable);
   });
 }
 
+test('raw get rejects a corrupted partial slice before returning any bytes', async t => {
+  const { client } = requester(t, h => {
+    const part = readPart(Buffer.of(0, 255, 128, 1), h);
+    part.bytes[0] ^= 1;
+    return part;
+  });
+  await assert.rejects(client.call({ op: 'get', ...ref, offset: 1, length: 2 }), unavailable);
+});
+
+for (const length of [13, MAX_CHUNK + 13]) {
+  test(`whole get verifies the object digest even with valid chunk hashes (${length} bytes)`, async t => {
+    const source = randomBytes(length);
+    let wrongDigest = false;
+    const { client } = requester(t, h => {
+      const part = readPart(source, h);
+      if (wrongDigest) part.result.objectSha256 = '0'.repeat(64);
+      return part;
+    });
+    const range = { ...ref, offset: 0, length };
+    assert.ok((await client.get(range)).equals(source));
+    wrongDigest = true;
+    await assert.rejects(client.get(range), unavailable);
+  });
+}
+
+test('metadata exposes a required lowercase object digest', async t => {
+  const result = { objectId: ref.objectId, generation: ref.generation, sizeBytes: 3 };
+  const { client } = requester(t, () => ({ result }));
+  await assert.rejects(client.metadata(ref), unavailable);
+  result.objectSha256 = 'A'.repeat(64);
+  await assert.rejects(client.metadata(ref), unavailable);
+  result.objectSha256 = digest(Buffer.from('abc'));
+  assert.deepEqual(await client.metadata(ref), result);
+});
+
 test('patch keeps one upload and object offset but uses distinct chunk IDs and contiguous bytes', async t => {
   const data = randomBytes(MAX_CHUNK + 19);
-  const published = { published: true, objectId: 'obj', generation: 8, sizeBytes: data.length + 50 };
+  const object = Buffer.alloc(data.length + 50);
+  object.set(data, 33);
+  const published = { published: true, objectId: 'obj', generation: 8, sizeBytes: object.length, objectSha256: digest(object) };
   const { client, calls } = requester(t, h => ({ result: h.chunkOffset === 0
     ? { published: false, uploadId: h.uploadId, nextOffset: MAX_CHUNK } : published }));
   assert.deepEqual(await client.patch({ ...ref, offset: 33 }, data), published);
@@ -95,20 +140,51 @@ test('patch keeps one upload and object offset but uses distinct chunk IDs and c
   assert.ok(first.uploadId && first.uploadId === last.uploadId);
   assert.ok(first.requestId && last.requestId && first.requestId !== last.requestId);
   assert.deepEqual([first.chunkOffset, last.chunkOffset], [0, MAX_CHUNK]);
-  for (const { header: h } of calls) {
+  for (const { header: h, bytes } of calls) {
     assert.deepEqual([h.op, h.generation, h.offset, h.totalBytes], ['patch', 7, 33, data.length]);
+    assert.equal(h.chunkSha256, digest(bytes));
+    assert.equal(h.uploadSha256, digest(data));
   }
   assert.ok(Buffer.concat(calls.map(c => c.bytes)).equals(data));
 });
 
+test('single-chunk call fills missing digests and preserves explicit digests on the wire', async t => {
+  const data = Buffer.of(0, 128, 255);
+  const header = { op: 'put', ...ref, uploadId: 'u', offset: 0, chunkOffset: 0, totalBytes: data.length };
+  const result = { published: true, objectId: 'obj', generation: 8, sizeBytes: data.length, objectSha256: digest(data) };
+  const { client, calls } = requester(t, () => ({ result }));
+  assert.deepEqual((await client.call(header, data)).result, result);
+  assert.equal(calls[0].header.chunkSha256, digest(data));
+  assert.equal(calls[0].header.uploadSha256, digest(data));
+  const explicit = { ...header, chunkSha256: '1'.repeat(64), uploadSha256: '2'.repeat(64) };
+  await assert.rejects(client.call(explicit, data), unavailable);
+  assert.equal(calls[1].header.chunkSha256, explicit.chunkSha256);
+  assert.equal(calls[1].header.uploadSha256, explicit.uploadSha256);
+});
+
+test('create and put reject publication of a different object with the expected size', async t => {
+  const data = randomBytes(MAX_CHUNK + 3);
+  const { client } = requester(t, h => ({ result: h.chunkOffset === 0
+    ? { published: false, uploadId: h.uploadId, nextOffset: MAX_CHUNK }
+    : { published: true, objectId: 'obj', generation: h.generation + 1, sizeBytes: data.length, objectSha256: h.chunkSha256 } }));
+  await assert.rejects(client.create({ ...ref, generation: 0 }, data), unavailable);
+  await assert.rejects(client.put(ref, data), unavailable);
+});
+
 test('explicit call retry after a lost acknowledgement preserves the frame and refreshes the nonce', async t => {
-  const header = { ...ref, op: 'put', requestId: 'retry-1', uploadId: 'upload', totalBytes: 7, offset: 0, chunkOffset: 0 };
-  const chunk = Buffer.of(0, 255, 128);
+  const data = Buffer.of(0, 255, 128, 1, 2, 3, 4);
+  const header = { ...ref, op: 'put', requestId: 'retry-1', uploadId: 'upload', totalBytes: data.length,
+    offset: 0, chunkOffset: 0, uploadSha256: digest(data) };
+  const chunk = data.subarray(0, 3);
   const ack = { published: false, uploadId: 'upload', nextOffset: 3 };
   const { client, calls } = requester(t, () => calls.length === 1 ? null : { result: ack });
+  await assert.rejects(client.call({ ...header, uploadSha256: undefined }, chunk), { code: 'INVALID', status: 400 });
+  assert.equal(calls.length, 0);
   await assert.rejects(client.call(header, chunk), { code: 'ECONNRESET' });
   assert.deepEqual((await client.call(header, chunk)).result, ack);
   assert.equal(calls[0].header.requestId, 'retry-1');
+  assert.equal(calls[0].header.chunkSha256, digest(chunk));
+  assert.equal(calls[0].header.uploadSha256, digest(data));
   assert.deepEqual(calls[1].raw, calls[0].raw);
   assert.notEqual(calls[1].nonce, calls[0].nonce);
 });
