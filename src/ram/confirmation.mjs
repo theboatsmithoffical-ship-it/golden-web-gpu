@@ -23,10 +23,16 @@ export function isWrite(op) {
   return op === 'create' || op === 'put' || op === 'patch';
 }
 
+function checkedSha256(value) {
+  check(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+  return value;
+}
+
 // Reconstruct the only possible successful reply from the *dispatched* command
 // and previously acknowledged metadata. The worker doesn't choose the fence,
 // lease size, range, next upload offset or generation it gets credit for.
-function expectedResult({ command: c, workerId, reservedBytes, objectSize, generation, payloadSize }) {
+function expectedResult(slot, replySha256, patchSha256) {
+  const { command: c, workerId, reservedBytes, objectSize, generation, payloadSize } = slot;
   switch (c.op) {
     case 'reserve':
     case 'renew':
@@ -37,24 +43,36 @@ function expectedResult({ command: c, workerId, reservedBytes, objectSize, gener
       };
     case 'release': return { released: true };
     case 'delete': return { deleted: true };
-    case 'metadata': return { objectId: c.objectId, generation, sizeBytes: objectSize };
-    case 'get':
-      return { objectId: c.objectId, generation, sizeBytes: objectSize, offset: c.offset, length: c.length };
+    case 'metadata':
+    case 'get': {
+      const meta = { objectId: c.objectId, generation, sizeBytes: objectSize,
+        objectSha256: checkedSha256(slot.objectSha256) };
+      if (c.op === 'metadata') return meta;
+      // A full read in one chunk must also reproduce the committed digest.
+      if (c.offset === 0 && c.length === objectSize) check(replySha256 === meta.objectSha256);
+      return { ...meta, offset: c.offset, length: c.length, chunkSha256: checkedSha256(replySha256) };
+    }
     case 'create':
     case 'put':
     case 'patch': {
       const nextOffset = c.chunkOffset + payloadSize;
       if (nextOffset < c.totalBytes) return { published: false, uploadId: c.uploadId, nextOffset };
+      check(nextOffset === c.totalBytes);
       return {
         published: true, objectId: c.objectId, generation: c.generation + 1,
         sizeBytes: c.op === 'patch' ? objectSize : c.totalBytes,
+        // A patch upload covers only the replacement slice. Only the engine
+        // has the full updated object; pin its digest for subsequent reads.
+        objectSha256: checkedSha256(c.op === 'patch' ? patchSha256 : c.uploadSha256),
       };
     }
     default: throw new Error('Unknown RAM operation');
   }
 }
 
-export function confirm(slot, header, replySize) {
+// replySha256 comes from hashing the actual reply payload at the coordinator,
+// independently of the worker's result fields and the signed frame digest.
+export function confirm(slot, header, replySize, replySha256) {
   const { command: c } = slot;
   check(header.bootId === c.bootId && header.commandId === c.commandId, 'STALE');
   const common = ['bootId', 'commandId', 'ok', 'telemetry'];
@@ -65,7 +83,7 @@ export function confirm(slot, header, replySize) {
   }
   fields(header, ...common, 'result');
   check(header.ok === true && replySize === (c.op === 'get' ? c.length : 0));
-  const result = expectedResult(slot);
+  const result = expectedResult(slot, replySha256, header.result?.objectSha256);
   fields(header.result, ...Object.keys(result));
   check(Object.entries(result).every(([key, value]) => header.result[key] === value));
   if (c.op !== 'release') check(header.telemetry.reservedBytes >= slot.reservedBytes);
