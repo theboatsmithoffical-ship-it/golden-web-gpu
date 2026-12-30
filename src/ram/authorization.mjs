@@ -90,7 +90,7 @@ export function createRamAuthorization({ db, env }) {
   }
 
   function worker(req, workerId, rawFrame, now = Date.now()) {
-    if (!isId(workerId) || !['hello', 'poll', 'result', 'bye'].some(
+    if (!isId(workerId) || !['hello', 'poll', 'result', 'bye', 'checkpoint'].some(
       (action) => req?.url === `/api/ram/v1/worker/${workerId}/${action}`
     )) throw failure(400, 'INVALID');
     const { ts, nonce, sig } = credentials(req, rawFrame, now);
