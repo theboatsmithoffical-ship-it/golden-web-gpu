@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRamTransport } from './transport.mjs';
 import { MAX_CHUNK } from './wire.mjs';
 
 const MAX_OBJECT = 64 * 1024 * 1024;
 const LEASE = ['allocationId', 'bootId', 'leaseVersion'];
 const OBJECT = [...LEASE, 'objectId'];
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const isSha256 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const isId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value) && !Buffer.isBuffer(value);
@@ -58,17 +60,23 @@ function checkReply(h, sentLength, reply) {
       }
       expectReply(next === h.totalBytes && r.published === true && r.generation === h.generation + 1);
       expectReply(h.op === 'patch' ? r.sizeBytes >= h.offset + h.totalBytes : r.sizeBytes === h.totalBytes);
+      // A partial patch hashes only the replacement bytes, not the resulting object.
+      if (h.op !== 'patch' || (h.offset === 0 && h.totalBytes === r.sizeBytes)) {
+        expectReply(r.objectSha256 === h.uploadSha256);
+      }
       break;
     }
     case 'get':
       expectReply(r.generation === h.generation && r.offset === h.offset && r.length === h.length &&
         bytes.length === h.length && r.offset + r.length <= r.sizeBytes);
+      expectReply(r.chunkSha256 === sha256(bytes));
+      if (r.offset === 0 && r.length === r.sizeBytes) expectReply(r.objectSha256 === r.chunkSha256);
       break;
     case 'metadata': break;
     default: fail('Unknown RAM operation');
   }
   expectReply(isId(r.objectId) && r.objectId === h.objectId && positive(r.generation) &&
-    positive(r.sizeBytes) && r.sizeBytes <= MAX_OBJECT);
+    positive(r.sizeBytes) && r.sizeBytes <= MAX_OBJECT && isSha256(r.objectSha256));
 }
 
 export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
@@ -84,6 +92,18 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
     if (bytes.length > MAX_CHUNK) fail('RAM chunk exceeds limit', 'TOO_LARGE', 413);
     const command = { ...header, requestId, jobId };
     if (command.op === 'get') checkRange(command.offset, command.length, MAX_CHUNK);
+    if (command.op === 'create' || command.op === 'put' || command.op === 'patch') {
+      const needChunk = command.chunkSha256 === undefined;
+      const needUpload = command.uploadSha256 === undefined;
+      if (needUpload && (command.chunkOffset !== 0 || command.totalBytes !== bytes.length)) {
+        fail('Multi-chunk RAM writes require uploadSha256');
+      }
+      if (needChunk || needUpload) {
+        const digest = sha256(bytes);
+        if (needChunk) command.chunkSha256 = digest;
+        if (needUpload) command.uploadSha256 = digest;
+      }
+    }
     // One ID per logical frame, assigned before the transport can retry it.
     const reply = await transport.post(path, command, bytes);
     checkReply(command, bytes.length, reply);
@@ -105,6 +125,8 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
     checkRange(offset, totalBytes);
     const uploadId = randomUUID();
     const header = { op, ...ref, generation, uploadId, totalBytes, offset };
+    // For a single chunk call() computes both digests in one pass.
+    if (totalBytes > MAX_CHUNK) header.uploadSha256 = sha256(bytes);
     let result;
     for (let chunkOffset = 0; chunkOffset < totalBytes; chunkOffset += MAX_CHUNK) {
       const chunk = bytes.subarray(chunkOffset, chunkOffset + MAX_CHUNK);
@@ -118,21 +140,24 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
     const { generation, offset, length } = args;
     if (!positive(generation)) fail('Invalid RAM read generation');
     checkRange(offset, length);
-    let output, sizeBytes;
+    let output, sizeBytes, objectSha256;
     for (let done = 0; done < length; done += MAX_CHUNK) {
       const { result, bytes } = await call({
         op: 'get', ...ref, generation, offset: offset + done, length: Math.min(MAX_CHUNK, length - done),
       });
       if (done === 0) {
         sizeBytes = result.sizeBytes;
+        objectSha256 = result.objectSha256;
         // call() validated this chunk. The full caller range may still overrun the object.
         if (offset + length > sizeBytes) fail('RAM read exceeds object size');
         output = Buffer.alloc(length);
       } else {
-        expectReply(result.sizeBytes === sizeBytes);
+        expectReply(result.sizeBytes === sizeBytes && result.objectSha256 === objectSha256);
       }
       output.set(bytes, done);
     }
+    // checkReply already verifies whole objects returned in one frame.
+    if (offset === 0 && length === sizeBytes && length > MAX_CHUNK) expectReply(sha256(output) === objectSha256);
     return output;
   }
 
