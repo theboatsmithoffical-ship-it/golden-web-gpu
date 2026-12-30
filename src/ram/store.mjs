@@ -2,6 +2,7 @@
 // and digests enter this module. The live relay owns the buffers and sockets.
 import { randomUUID } from 'node:crypto';
 import { withTx } from '../db.mjs';
+import { objectOffer } from './admission.mjs';
 import { validateTelemetry } from './commands.mjs';
 import { check, confirm, isWrite, statusOf } from './confirmation.mjs';
 
@@ -181,15 +182,6 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
     withTx(db, () => retire(workerId, bootId));
   }
 
-  // One pending command exclusively owns a provider. An offer is already net
-  // of engine reservations, so cap by the confirmed balance rather than
-  // subtracting those same reservations twice from contributableBytes.
-  function offer(workerId, t, now) {
-    const { used } = db.prepare(`SELECT coalesce(sum(bytes),0) AS used FROM ram_allocations
-      WHERE worker_id=? AND status='active' AND expires_at>?`).get(workerId, now);
-    return Math.min(t.contributableBytes, t.capacityBytes - used);
-  }
-
   function choose(c, busy, now) {
     const rows = db.prepare(`SELECT * FROM ram_providers WHERE active=1 AND fresh_until>?
       AND (? IS NULL OR worker_id=?) ORDER BY last_seen DESC`).all(now, c.workerId ?? null, c.workerId ?? null);
@@ -198,7 +190,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
       if (busy.has(row.worker_id)) continue;
       const t = JSON.parse(row.telemetry);
       if (t.pressure) { problem = 'PRESSURE'; continue; }
-      if (offer(row.worker_id, t, now) >= c.bytes) return row;
+      if (objectOffer(db, row, t, now) >= c.bytes) return row;
       problem = 'CAPACITY';
     }
     check(false, problem);
@@ -297,7 +289,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
     check(slot.expiresAt > now, 'STALE');
     const t = JSON.parse(row.telemetry);
     if (c.op === 'reserve' || isWrite(c.op)) check(!t.pressure, 'PRESSURE');
-    if (c.op === 'reserve') check(offer(slot.workerId, t, now) >= c.bytes, 'CAPACITY');
+    if (c.op === 'reserve') check(objectOffer(db, row, t, now) >= c.bytes, 'CAPACITY');
   }
 
   function record(c, outcome) {
