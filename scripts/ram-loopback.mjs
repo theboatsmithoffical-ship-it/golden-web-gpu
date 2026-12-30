@@ -21,8 +21,10 @@ const benchmark = ['warmups', 'runs', 'sizes'];
 const usage = `Usage: node scripts/ram-loopback.mjs [--ram-mb 32] [--benchmark [--warmups N] [--runs N] [--sizes BYTES,...]]
 Run npm run ram:build first, or set GW_RAM_BIN. Requires OpenSSL.
 Starts an ephemeral HTTPS coordinator and RAM-only worker on this host, then runs
-the verified demo and optionally the loopback benchmark. Each lease needs twice
-the payload size. The worker honors GW_RAM_MB and these owner limits:
+the verified demo and optionally the loopback benchmark. The demo reserves the
+payload plus the staged patch (1,048,579 + 32 bytes by default). Each benchmark
+lease reserves only its payload (64 KiB, 1 MiB or 8 MiB by default).
+The worker honors GW_RAM_MB and these owner limits:
   ${limits.map(name => `--${name}`).join(' ')}
 Example: node scripts/ram-loopback.mjs --benchmark --warmups 1 --runs 5 --sizes 65536,1048576`;
 
