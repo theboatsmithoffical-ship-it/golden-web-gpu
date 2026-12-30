@@ -38,3 +38,34 @@ worker retired with `active: false`.
 
 This single-host run does not establish two-physical-host operation, native
 macOS or Linux behavior, or acceptance of later revisions.
+
+## M5/M6 — initial checkpoint release gate
+
+The integration maintainer reported **234/234 tests passed**, with no failures
+or skips, on frozen revision `a8eb8f5` before the final custom owner signing patch.
+
+- `npm run ram:check`: formatting, strict Clippy and build passed; 53/53 Rust
+  tests and 48/48 Node RAM integration tests passed.
+- `npm test`: 133/133 passed.
+
+**M5:** Mixed CPU/RAM execution, claim and release ordering, lease handling,
+telemetry sequencing, acknowledgement retries and restart checks passed.
+
+**M6:** All six signed CLI checkpoint scenarios passed. With the RAM provider
+still available after compute worker A saved a checkpoint, worker B ran only
+the remaining `sha256_iter` iterations. B recomputed from the start after
+provider loss, authenticated requester release, a deliberately altered expected
+envelope digest, a generation mismatch or revoked delegation. The digest test
+changed metadata, not hardware. After revocation B made no checkpoint read.
+Each case produced exactly one 85/15 settlement.
+
+**Setup:** Windows 11 10.0.26300 x64, Intel Core i7-10510U @ 1.80 GHz, 8 logical
+CPUs, 8,367,099,904 bytes RAM, Node 24.24.0 and Rust 1.99.1. The debug Rust
+engine ran on loopback with verified HTTPS using an ephemeral certificate.
+
+**Loopback reference:** A separate Node self-echo using 16-byte messages over
+a persistent connection measured a median application RTT of **0.124 ms**
+(50 warmups, 501 samples timed with `process.hrtime.bigint()`). Physical network
+bandwidth was unmeasured.
+
+[Scheduling](SCHEDULING.md) · [Checkpoints](CHECKPOINTS.md) · [Stress](STRESS.md) · [Operations](OPERATIONS.md)
