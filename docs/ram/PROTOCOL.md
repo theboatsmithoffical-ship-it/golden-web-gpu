@@ -6,6 +6,7 @@ Requester → HTTPS coordinator → worker-initiated HTTPS relay → private Rus
 
 - Coordinator: `GW_RAM_ENABLED=1` enables routes (otherwise 404). `GW_RAM_REQUESTERS` is a JSON file path. Use existing `GW_TLS_CERT`/`GW_TLS_KEY` or `GW_TLS_SELF_SIGNED`. Fail startup on invalid enabled configuration.
 - Worker: `--ram` / `GW_RAM_ENABLED=1`, `--ram-mb` / `GW_RAM_MB` (positive integer MiB), `--ram-bin` / `GW_RAM_BIN` (executable path), `--ram-min-free-mb` / `GW_RAM_MIN_FREE_MB` (default 512). CLI overrides environment.
+- Provider mode: add `--ram-only` to `--ram` or `GW_RAM_ENABLED=1`. The worker pauses its compute slot before hello and runs the RAM relay without claiming compute tasks.
 - Require verified HTTPS **from enrollment**, including registration, reconnect and relay. Use `--coordinator`, `--ca` / `GW_TLS_CA`; reject HTTP, redirects, insecure flags/environment and credentials from another origin.
 - Requester file: `{"alice-key":{"principal":"alice","publicKey":"<Ed25519 SPKI PEM>","jobIds":["job_123"]}}`. Exact operator-authorized RAM namespaces, independent of legacy jobs and `x-gw-user`. Never accept caller-supplied principal.
 
@@ -25,7 +26,7 @@ Unix milliseconds, nonnegative safe integers, IDs matching `^[A-Za-z0-9_-]{1,64}
 **POST only** under `/api/ram/v1`, no GET or query. Sign each request using Ed25519 over `network.mjs`'s `workerSignatureMessage('POST',path,ts,nonce,rawFrame)` (SHA-256 hex of the complete exact frame). Headers `x-gw-ts`, `x-gw-nonce`, `x-gw-sig` (base64 signature). Fresh UUID nonce, ±60000 ms skew, persist consumed nonces through expiry.
 
 - `/request/:keyId`: verify mapped key, separate requester nonces, authorize `jobId` every call.
-- `/worker/:workerId/{hello,poll,result}`: mandatory `verifyWorkerRequest(...,60000)` against enrolled key; no token fallback.
+- `/worker/:workerId/{hello,poll,result,bye}`: mandatory `verifyWorkerRequest(...,60000)` against enrolled key; no token fallback.
 
 HTTP 200 `{ok:true,result}`; errors `{ok:false,code,error}`. 400 `INVALID`, 401 `UNAUTHORIZED`, 403 `FORBIDDEN`, 404 `NOT_FOUND`, 409 `STALE`/`CONFLICT`, 413 `TOO_LARGE`, 503 `UNAVAILABLE`/`PRESSURE`/`CAPACITY`, 504 `TIMEOUT`. JS errors expose `.code,.status`.
 
@@ -56,6 +57,7 @@ Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise IPC heade
 - hello `{bootId,telemetry}` → `{ok:true,result:{accepted:true}}`. Fresh engine boot retires previous boot and allocations; reject retired boots.
 - poll `{bootId,telemetry}` → `{ok:true,result:{command}}` plus optional raw payload; `command:null` after 10 seconds idle.
 - result request **and IPC reply** `{bootId,commandId,ok,result?,code?,error?,telemetry}` plus optional get bytes. HTTP acknowledgement `{ok:true,result:{accepted:true}}`.
+- bye: on shutdown after hello, send signed `POST /api/ram/v1/worker/:workerId/bye` with `{bootId}` → `{ok:true,result:{accepted:true}}`. Retire only the matching boot and its allocations.
 
 Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases. Pressure boolean true forces zero contribution; reject reserve/write, allow cleanup. No placement on samples older than 25 seconds. Fail closed on engine death, invalid frames or uncertain state.
 
