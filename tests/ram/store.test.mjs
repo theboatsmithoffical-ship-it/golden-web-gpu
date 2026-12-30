@@ -139,6 +139,24 @@ test('placement uses fresh independent telemetry, honors a target and rechecks p
   assert.deepEqual(store.sweep(now + 25_000).sort(), ['second', 'worker']);
 });
 
+test('optional host headroom is independent of the owner cap and zero under pressure', t => {
+  const { store, provider, begin } = setup(t);
+  const stored = () => JSON.parse(provider().telemetry);
+  assert.equal(Object.hasOwn(stored(), 'hostHeadroomBytes'), false);
+  const hello = sample(0, { hostHeadroomBytes: 600, extra: 'discard' });
+  store.report('worker', 'new', hello, now, true);
+  assert.equal(stored().hostHeadroomBytes, 600);
+  assert.equal(Object.hasOwn(stored(), 'extra'), false);
+  store.report('worker', 'new', sample(0, { hostHeadroomBytes: 0 }), now);
+  assert.equal(stored().hostHeadroomBytes, 0);
+  const slot = begin(reserve);
+  const pressure = sample(80, { pressure: true, contributableBytes: 0, hostHeadroomBytes: 500 });
+  complete(store, slot, leaseFor(slot), pressure);
+  assert.equal(stored().hostHeadroomBytes, 0);
+  store.report('worker', 'new', sample(80), now);
+  assert.equal(Object.hasOwn(stored(), 'hostHeadroomBytes'), false);
+});
+
 test('a missing or invalid report sequence cannot refresh or replace a boot', t => {
   const { store, provider } = setup(t);
   const before = provider();
