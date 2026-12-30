@@ -1,4 +1,4 @@
-# Golden Web RAM v1 — M0–4 interface contract (to be verified)
+# Golden Web RAM v1 — M0–6 interface contract (to be verified)
 
 Requester → HTTPS coordinator → worker-initiated HTTPS relay → private Rust process. SQLite stores control metadata only. Object bytes are volatile. Keep legacy scheduling, pricing and 85/15 settlement unchanged.
 
@@ -27,7 +27,7 @@ Unix milliseconds, nonnegative safe integers, IDs matching `^[A-Za-z0-9_-]{1,64}
 **POST only** under `/api/ram/v1`, no GET or query. Sign each request using Ed25519 over `network.mjs`'s `workerSignatureMessage('POST',path,ts,nonce,rawFrame)` (SHA-256 hex of the complete exact frame). Headers `x-gw-ts`, `x-gw-nonce`, `x-gw-sig` (base64 signature). Fresh UUID nonce, ±60000 ms skew, persist consumed nonces through expiry.
 
 - `/request/:keyId`: verify mapped key, separate requester nonces, authorize `jobId` every call.
-- `/worker/:workerId/{hello,poll,result,bye}`: mandatory `verifyWorkerRequest(...,60000)` against enrolled key; no token fallback.
+- `/worker/:workerId/{hello,poll,result,bye,checkpoint}`: mandatory `verifyWorkerRequest(...,60000)` against enrolled key; no token fallback.
 
 HTTP 200 `{ok:true,result}`; errors `{ok:false,code,error}`. 400 `INVALID`, 401 `UNAUTHORIZED`, 403 `FORBIDDEN`, 404 `NOT_FOUND`, 409 `STALE`/`CONFLICT`, 413 `TOO_LARGE`, 503 `UNAVAILABLE`/`PRESSURE`/`CAPACITY`, 504 `TIMEOUT`. JS errors expose `.code,.status`.
 
@@ -40,6 +40,7 @@ Flat header `{op,requestId,jobId,...}`. `L={allocationId,bootId,leaseVersion}`, 
 | reserve | `bytes,ttlMs,workerId?` | `L+{workerId,bytes,expiresAt}` |
 | renew | `L,ttlMs` | Updated reservation, incremented leaseVersion |
 | release | `L` | `{released:true}` |
+| bindCheckpoint | `L,computeJobId` | `{bound:true,computeJobId}` |
 | create, put, patch | `O,generation,uploadId,totalBytes,offset,chunkOffset,chunkSha256,uploadSha256` + raw chunk | Publication below |
 | metadata | `O` | `{objectId,generation,sizeBytes,objectSha256}` |
 | get | `O,generation,offset,length` | Metadata plus `offset,length,chunkSha256` and raw bytes |
@@ -50,6 +51,21 @@ Flat header `{op,requestId,jobId,...}`. `L={allocationId,bootId,leaseVersion}`, 
 Create requires unused ID and generation 0. Put replaces an existing object. Patch replaces an in-bounds range without resizing. `offset=0` except patch. `totalBytes` is entire write length. Stage contiguous chunks starting at `chunkOffset=0`, immutable upload parameters, one upload per object. Intermediate `{published:false,uploadId,nextOffset}`. Exact completion with matching digests atomically publishes and increments generation, returning `{published:true,objectId,generation,sizeBytes,objectSha256}`. Readers see committed data only. Charge staging against quota; discard incomplete uploads after 30 seconds idle, release or expiry. No deleted ID reuse within allocation.
 
 Each integrity field is SHA-256 of raw bytes, encoded as 64 lowercase hex characters. `chunkSha256` covers only the current write chunk or returned get slice. `uploadSha256` covers the entire incoming write (only replacement bytes for patch) and stays constant across chunks. `objectSha256` covers the entire committed object, including unchanged bytes after a patch. It must match `uploadSha256` for create and put.
+
+## Compute checkpoints (M6)
+
+`await client.bindCheckpoint({...lease,computeJobId,requestId?})` sends a signed `POST /api/ram/v1/request/:keyId` with `{op:'bindCheckpoint',jobId,requestId,allocationId,bootId,leaseVersion,computeJobId}` and no payload. The client supplies its configured RAM namespace (`jobId`) and generates `requestId` if omitted. Success returns `{bound:true,computeJobId}` with no payload.
+
+Only the operator-provisioned principal in the authorized RAM namespace can bind a live, dedicated allocation. The binding is exclusive to the specified compute job. Its requester must match the principal, and the job must be an unstarted `sha256_iter` with exactly one unit and one replica.
+
+Compute workers opt in with `--ram-checkpoints`. Both operations use signed `POST /api/ram/v1/worker/:workerId/checkpoint` and require the signing worker to hold the active task lease for the specified `attempt`.
+
+| Request header | Request payload | Result and response payload |
+|---|---|---|
+| `{op:'checkpointSave',taskId,attempt,progress}` | Exactly 32 raw bytes | `{saved:true,progress}` with no payload |
+| `{op:'checkpointLoad',taskId,attempt}` | None | `{loaded:true,progress}` with exactly 32 raw bytes, or `{loaded:false}` with no payload |
+
+Checkpoints are volatile. If a checkpoint is missing or unavailable, the worker recomputes from the start.
 
 ## Engine and relay
 
@@ -62,7 +78,7 @@ Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise the IPC h
 - result request **and IPC reply** `{bootId,commandId,ok,result?,code?,error?,telemetry}` plus optional get bytes. HTTP acknowledgement `{ok:true,result:{accepted:true}}`.
 - bye: on shutdown after hello, send signed `POST /api/ram/v1/worker/:workerId/bye` with `{bootId}` → `{ok:true,result:{accepted:true}}`. Retire only the matching boot and its allocations.
 
-Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases.
+Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. M5 adds the optional signed telemetry field `hostHeadroomBytes`. Refresh after every mutation including writes and releases.
 
 Only signed hello, poll and result reports require `telemetry.reportSeq`. The relay adds this positive safe integer, strictly increasing across reports within a boot; raw Rust IPC needs no sequence. Order reports by sequence, allowing equal `sampledAt` timestamps. Require receipt freshness separately: no placement 25 seconds after the last accepted report.
 
