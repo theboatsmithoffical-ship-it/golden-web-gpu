@@ -569,6 +569,67 @@ mod tests {
     }
 
     #[test]
+    fn impossible_replacements_fail_on_the_first_chunk_without_locking_the_object() {
+        const MIB: u64 = 1 << 20;
+        let size = 8 * MIB;
+        let quota = 12 * MIB;
+        let mut s = ObjectStore::default();
+        let original = create("a", "init", size);
+        let page = vec![b'a'; MAX_CHUNK];
+        for offset in (0..size).step_by(MAX_CHUNK) {
+            s.write(at(original, offset), &page, quota, 0).unwrap();
+        }
+
+        for req in [put(size), patch(0, size)] {
+            assert_eq!(s.write(req, b"x", quota, 1), Err("CAPACITY"));
+            assert_eq!((s.used(), s.staged()), (size, 0));
+            assert_eq!(s.metadata("a"), Ok((1, size)));
+            assert_eq!(s.read("a", 1, 0, 1).unwrap(), b"a");
+        }
+        assert_eq!(s.write(put(2), b"ok", quota, 2), published(2, 2));
+    }
+
+    #[test]
+    fn concurrent_uploads_count_once_when_streaming_at_the_quota_boundary() {
+        let mut s = seeded(b"old!");
+        let b = create("b", "other", 3);
+        assert_eq!(s.write(b, b"ab", 9, 0), pending(2));
+        assert_eq!(s.write(put(4), b"n", 9, 1), Err("CAPACITY"));
+        assert_eq!((s.used(), s.staged()), (4, 2));
+        assert_eq!(s.read("a", 1, 0, 4).unwrap(), b"old!");
+
+        // Four retained bytes + two staged for b + three for a exactly fit.
+        let req = put(3);
+        assert_eq!(s.write(req, b"n", 9, 2), pending(1));
+        assert_eq!(s.write(at(req, 1), b"e", 9, 3), pending(2));
+        assert_eq!(s.write(at(req, 2), b"w", 9, 4), published(2, 3));
+        assert_eq!((s.used(), s.staged()), (3, 2));
+        assert_eq!(s.write(at(b, 2), b"c", 9, 5), published(1, 3));
+        assert_eq!(s.read("a", 2, 0, 3).unwrap(), b"new");
+        assert_eq!(s.read("b", 1, 0, 3).unwrap(), b"abc");
+        assert_eq!((s.used(), s.staged()), (6, 0));
+    }
+
+    #[test]
+    fn tiny_lease_bounds_tombstones_and_rejected_creates_consume_no_slots() {
+        let mut s = ObjectStore::default();
+        let c = create("c", "upload", 3);
+        assert_eq!(s.write(c, b"x", 2, 0), Err("CAPACITY"));
+        assert_eq!(s.staged(), 0);
+        for id in ["a", "b"] {
+            let req = create(id, "upload", 1);
+            assert_eq!(s.write(req, b"x", 2, 1), published(1, 1));
+            s.delete(id, 1).unwrap();
+            assert_eq!(s.write(req, b"x", 2, 2), Err("CONFLICT"));
+        }
+        assert_eq!((s.used(), s.staged()), (0, 0));
+        assert_eq!(
+            s.write(create("c", "upload", 1), b"x", 2, 3),
+            Err("CAPACITY")
+        );
+    }
+
+    #[test]
     fn quota_counts_committed_staged_and_publishing_bytes_before_mutation() {
         let mut s = seeded(b"keep");
         let extra = create("b", "extra", 1);
