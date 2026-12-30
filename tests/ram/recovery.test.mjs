@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startRamNetwork } from '../fixtures/ram-network.mjs';
@@ -138,4 +139,127 @@ test('RAM TTL expires the live lease, committed bytes and unfinished upload on t
   assert.notEqual(next.allocationId, lease.allocationId);
   await client.release(next);
   assert.equal(net.allocationStatus(lease.allocationId), 'expired');
+});
+
+// Let the renewal consume any outstanding long poll and confirm normally. From
+// that result onward, drop only this provider's polls before the HTTPS handler
+// can refresh its report. The relay samples the running engine on each retry.
+async function interruptAfterRenewal(net, lease, during) {
+  const { server, workerId, client } = net;
+  const path = `/api/ram/v1/worker/${workerId}`;
+  const [route] = server.listeners('request');
+  let armed = false, dropped = 0;
+  function gate(req, res) {
+    if (req.url === `${path}/result`) armed = true;
+    if (armed && req.url === `${path}/poll`) {
+      dropped++;
+      return res.destroy();
+    }
+    return route.call(server, req, res);
+  }
+  server.off('request', route).on('request', gate);
+  try {
+    const current = await client.renew({ ...lease, ttlMs: 240_000 });
+    const last = net.telemetry();
+    await waitFor('interrupted poll and retry', () => dropped >= 2, 5_000);
+    await during(last);
+    assert.deepEqual(net.telemetry(), last, 'no accepted report during the interruption');
+    return { current, last };
+  } finally {
+    server.off('request', gate).on('request', route);
+  }
+}
+
+function checkCleanup(net, workerId) {
+  const { reservedBytes, usedBytes, stagedBytes } = net.telemetry(workerId);
+  assert.deepEqual([reservedBytes, usedBytes, stagedBytes], [0, 0, 0]);
+  assert.equal(net.db.prepare("SELECT 1 FROM ram_allocations WHERE status='active'").get(), undefined);
+  assert.equal(net.db.prepare('SELECT 1 FROM ram_receipts WHERE pending_bytes != 0 OR outcome IS NULL').get(), undefined);
+}
+
+test('RAM brief interruption: expired bytes stay unavailable until the live boot reports reclamation', async t => {
+  const { net, lease, data, read } = await published(t);
+  const { client, workerId, capacityBytes } = net;
+  const reserve = (bytes, ttlMs = 60_000) => client.reserve({ workerId, bytes, ttlMs });
+  const short = await reserve(capacityBytes - lease.bytes, 5_000);
+  const extra = randomBytes(512);
+  await client.create({ ...short, objectId: read.objectId }, extra);
+
+  const { current, last } = await interruptAfterRenewal(net, lease, async sample => {
+    assert.equal(net.allocationStatus(short.allocationId), 'active');
+    assert.equal(sample.reservedBytes, capacityBytes);
+    assert.equal(sample.usedBytes, data.length + extra.length);
+    await waitFor('expiry during interruption', () => net.allocationStatus(short.allocationId) === 'expired', 12_000);
+    // SQLite has removed the short lease's charge, but the last report is full.
+    assert.ok(Date.now() >= short.expiresAt);
+    await assert.rejects(reserve(1), { code: 'CAPACITY', status: 503 });
+  });
+
+  await waitFor('reconnect report', () => net.telemetry().reportSeq > last.reportSeq, 10_000);
+  const sample = net.telemetry();
+  assert.ok(sample.sampledAt >= short.expiresAt);
+  assert.equal(sample.reservedBytes, current.bytes);
+  assert.equal(sample.usedBytes, data.length);
+  assert.equal(sample.contributableBytes, short.bytes);
+  await assert.rejects(client.put(read, extra), stale); // Pre-renewal writer.
+  assert.ok((await client.get({ ...read, ...current })).equals(data));
+
+  const next = await reserve(short.bytes);
+  assert.equal(next.bootId, lease.bootId);
+  assert.notEqual(next.allocationId, short.allocationId);
+  await assert.rejects(client.renew({ ...short, ttlMs: 60_000 }), stale);
+  await assert.rejects(client.release(short), stale);
+  assert.equal(net.telemetry().reservedBytes, capacityBytes);
+  await client.release(next);
+  await client.release(current);
+  checkCleanup(net, workerId);
+});
+
+test('RAM interruption past report freshness retires a still-leased boot and rejects its return', async t => {
+  const { net, lease, data, read } = await published(t);
+  const { client, workerId, db } = net;
+  const provider = db.prepare('SELECT active, last_seen, fresh_until FROM ram_providers WHERE worker_id=? AND boot_id=?');
+  const status = () => provider.get(workerId, lease.bootId);
+  const unavailable = () => assert.rejects(client.reserve({ workerId, bytes: 1, ttlMs: 60_000 }),
+    { code: 'UNAVAILABLE', status: 503 });
+
+  const { current, last } = await interruptAfterRenewal(net, lease, async sample => {
+    const before = status();
+    assert.equal(before.active, 1);
+    assert.ok(sample.contributableBytes > 0, 'the last offer could fit a new reservation');
+    assert.equal(before.fresh_until, Math.min(before.last_seen, sample.sampledAt) + 25_000);
+    await waitFor('retirement without bye', () => status().active === 0, 35_000);
+    assert.ok(Date.now() >= before.fresh_until && Date.now() < lease.expiresAt);
+    assert.equal(net.allocationStatus(lease.allocationId), 'lost');
+    await unavailable();
+  });
+
+  // Observe the real retry reaching the restored route. STALE ends this relay;
+  // a late poll cannot revive the boot or turn its last sample into free bytes.
+  const signal = AbortSignal.timeout(12_000);
+  const [req, res] = await once(net.server, 'request', { signal });
+  assert.equal(req.url, `/api/ram/v1/worker/${workerId}/poll`);
+  if (!res.writableFinished) await once(res, 'finish', { signal });
+  assert.equal(res.statusCode, 409);
+  const [bye] = await once(net.server, 'request', { signal });
+  assert.equal(bye.url, `/api/ram/v1/worker/${workerId}/bye`);
+  assert.equal(status().active, 0);
+  assert.deepEqual(net.telemetry(), last);
+  await unavailable();
+
+  // Repopulate on an independent provider, not from the retired row.
+  const peer = await net.addProvider();
+  assert.notEqual(peer, workerId);
+  const fresh = await client.reserve({ workerId: peer, bytes: current.bytes, ttlMs: 60_000 });
+  assert.notEqual(fresh.bootId, current.bootId);
+  assert.notEqual(fresh.allocationId, current.allocationId);
+  await client.create({ ...fresh, objectId: read.objectId }, data);
+  const lost = { ...read, ...current };
+  await assert.rejects(client.get(lost), stale);
+  await assert.rejects(client.put(lost, randomBytes(data.length)), stale);
+  await assert.rejects(client.renew({ ...current, ttlMs: 300_000 }), stale);
+  await assert.rejects(client.release(current), stale);
+  assert.ok((await client.get({ ...read, ...fresh })).equals(data));
+  await client.release(fresh);
+  checkCleanup(net, peer);
 });
