@@ -144,6 +144,8 @@ one worker timeout; allow time for the result to reach A before lease expiry.
   Require the same task, a later attempt on another worker, and `RAM checkpoint
   restored <taskId> 500000`. A checks scope, generation, length and digest before
   returning state from an earlier attempt. Completion alone does not prove restore.
+  Only a retry of the same task after lease expiry can resume. A replacement
+  task after an explicit failure or a tiebreak starts from zero.
 - **Fallback drill:** In a separate run, also stop B before replacement. Missing,
   stale, corrupt or unavailable state means recompute from zero. Look for
   `RAM checkpoint unavailable` on retry. The binding still requires an opted-in
@@ -175,6 +177,13 @@ Completion does **not** free the reservation. The requester's `finally` releases
 it after completion or on error. Expect `released: true` and zero reserved,
 used and staged bytes on idle B via `snapshot`. If B stopped or the lease
 expired, record the loss/expiry and release error separately from compute status.
+
+**Retention:** Release frees the volatile bytes. After release or loss, the old
+references grant no access. A retains one metadata-only binding per bound compute
+job, with no TTL or automatic pruning. It keeps retries opt-in, excludes B,
+rejects stale attempts and lets A acknowledge an identical signed result replay
+within the same valid attempt without paying twice.
+
 Stop B with Ctrl+C, confirm retirement, then stop A and clean up the private lab.
 For automated checks see `tests/ram/checkpoints.test.mjs` (delivered separately)
 and the [wire contract](PROTOCOL.md). Record only checks actually run.
