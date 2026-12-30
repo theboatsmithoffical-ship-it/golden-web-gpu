@@ -73,7 +73,11 @@ function sample(t, now, previous) {
   check(keys.every(key => Object.hasOwn(t, key)));
   if (previous) check(t.sampledAt >= previous.sampledAt, 'STALE');
   check(t.sampledAt > now - FRESH_MS && t.sampledAt <= now + 60_000, 'STALE');
-  return JSON.stringify(Object.fromEntries(keys.map(key => [key, t[key]])));
+  const stored = Object.fromEntries(keys.map(key => [key, t[key]]));
+  if (Object.hasOwn(t, 'hostHeadroomBytes')) {
+    stored.hostHeadroomBytes = t.pressure ? 0 : t.hostHeadroomBytes;
+  }
+  return JSON.stringify(stored);
 }
 
 function mutation(op) {
