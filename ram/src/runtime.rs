@@ -414,6 +414,37 @@ mod tests {
     }
 
     #[test]
+    fn last_slot_withdraws_only_new_offers_until_release() {
+        let mut engine = engine();
+        let other = Identity {
+            allocation_id: "other",
+            ..ID
+        };
+        engine.leases.reserve(other, 64, 60_000, 0, 64).unwrap();
+
+        // Hold available byte headroom constant regardless of the test host.
+        let mut healthy = engine.telemetry();
+        healthy.capacity_bytes = 256;
+        healthy.pressure = false;
+        healthy.contributable_bytes = 128;
+        let full = engine.limit_offer(healthy.clone());
+        assert_eq!(full.contributable_bytes, 0);
+        assert!(!full.pressure);
+
+        let renew = json!({"op":"renew", "commandId":"renew", "leaseVersion":1,
+            "ttlMs":90_000, "newExpiresAt":90_000});
+        let renewed = send(&mut engine, renew, &[], 1);
+        assert_eq!(renewed["result"]["leaseVersion"], 2);
+        assert_eq!(renewed["telemetry"]["contributableBytes"], 0);
+
+        let release = json!({"op":"release", "commandId":"free", "leaseVersion":2});
+        let released = send(&mut engine, release, &[], 2);
+        assert_eq!(released["telemetry"]["reservedBytes"], 64);
+        healthy.reserved_bytes = 64;
+        assert_eq!(engine.limit_offer(healthy).contributable_bytes, 128);
+    }
+
+    #[test]
     fn lost_renewal_ack_has_one_effect_and_only_recovers_the_current_version() {
         let mut engine = engine();
         let renew = json!({"op":"renew", "commandId":"first", "leaseVersion":1,
