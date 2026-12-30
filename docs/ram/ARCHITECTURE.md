@@ -23,14 +23,17 @@ the requester, coordinator and provider must all be trusted with plaintext.
    limits, executable and CA. First enrollment uses JSON `POST /api/workers/register`
    over verified HTTPS. Saved credentials bind the worker ID and Ed25519 key to
    that origin. `--ram-only` sets compute status to `paused` before RAM startup;
-   in mixed mode the relay runs independently of the compute loop.
+   in mixed mode the relay polls independently but obeys host controls.
 2. **Advertise.** `src/ram/relay.mjs` creates a fresh `bootId` and starts one
    long-lived child via `src/ram/engine.mjs`. The adapter passes limits and boot
    ID, with a minimal environment and no signing keys. The relay sends local
    `stats` telemetry in `hello`, waits for acceptance, then long-polls under
    `/api/ram/v1/worker/:workerId`. Reports older than 25 seconds cannot justify
    placement. Stopping closes the engine locally and attempts `bye` even if the
-   coordinator is unreachable.
+   coordinator is unreachable. A host pause or disconnect, reduced host limits
+   or the end of a scheduled window can withdraw RAM. So can a stop message
+   over the owner's IPC channel or loss of that channel. `resume()` resumes only
+   compute; sharing RAM again requires a worker restart with a new `bootId`.
 3. **Authorize and dispatch.** `src/ram/client.mjs` posts to
    `/api/ram/v1/request/:keyId`. The [coordinator contract](PROTOCOL.md) maps
    that key to an operator-defined principal and checks the exact `jobId` on
@@ -55,9 +58,13 @@ allows one pending IPC request and stops the child on timeout (5 s) or bad frami
 | Quantity | Meaning |
 | --- | --- |
 | Owner cap | `--ram-mb 64` sets a 64 MiB ceiling. `contributableBytes` is remaining safe headroom **after** reservations. Host headroom defaults to 512 MiB; pressure stops new reservations and writes. |
-| `reservedBytes` | Sum of live logical lease budgets in `ram/src/leases.rs`. Reserving does not allocate or pin that many physical bytes. |
+| `reservedBytes` | Sum of live logical lease budgets in `ram/src/leases.rs`. Reserving does not allocate or pin that many physical bytes. A full lease table blocks new reservations even with spare bytes and no pressure. |
 | `usedBytes` and `stagedBytes` | Committed objects and unfinished uploads in `ram/src/objects.rs`. Per lease, committed + staged + incoming chunk must fit its budget, even on the publishing chunk. |
 | RSS | Actual resident memory of each process. Measure separately: allocator and metadata overhead, protocol buffers and client copies are outside the logical byte counters. |
+
+Before staging each chunk, the engine also checks that the original object (zero
+bytes for `create`), other uploads' staged bytes and this upload's full declared
+size fit the lease together.
 
 For example, replacing a 4 MiB object with another 4 MiB object needs 8 MiB of
 lease space while the original remains readable. After publication, 4 MiB is
@@ -95,8 +102,9 @@ try {
   Each completed write publishes atomically and advances generation. One upload
   per object uses contiguous chunks, one `uploadId` and distinct `requestId`s.
   Idle staging expires after 30 seconds. `get` pins one generation across chunks
-  and assembles a Buffer. Objects are 1 byte–64 MiB subject to quota. `delete`
-  frees bytes but retires that ID for the allocation's lifetime.
+  and assembles a Buffer. Objects are 1 byte–64 MiB subject to quota. Each
+  allocation allows `min(quotaBytes, 4096)` IDs, including pending creates and
+  tombstones. `delete` frees bytes but retires the ID for the allocation's lifetime.
 
 For CLI use, [TESTING.md](TESTING.md) covers key provisioning, `npm start` with
 `GW_RAM_ENABLED=1` and `GW_RAM_REQUESTERS`, worker enrollment with
