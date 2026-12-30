@@ -617,18 +617,20 @@ mod tests {
 
     #[test]
     fn live_pending_and_deleted_ids_share_a_bounded_table() {
+        // Exercise the absolute ID ceiling with ample payload quota.
+        let quota = MAX_OBJECT;
         let mut s = seeded(b"a");
         for i in 0..MAX_IDS - 2 {
             let id = i.to_string();
-            s.write(create(&id, "init", 1), b"x", 3, 0).unwrap();
+            s.write(create(&id, "init", 1), b"x", quota, 0).unwrap();
             s.delete(&id, 1).unwrap();
         }
-        assert_eq!(s.write(create("b", "two", 2), b"b", 3, 0), pending(1));
+        assert_eq!(s.write(create("b", "two", 2), b"b", quota, 0), pending(1));
         let c = create("c", "three", 1);
-        assert_eq!(s.write(c, b"c", 3, 0), Err("CAPACITY"));
-        assert_eq!(s.write(put(1), b"y", 3, 0), published(2, 1));
+        assert_eq!(s.write(c, b"c", quota, 0), Err("CAPACITY"));
+        assert_eq!(s.write(put(1), b"y", quota, 0), published(2, 1));
         s.expire(IDLE_MS);
-        assert_eq!(s.write(c, b"c", 3, IDLE_MS), published(1, 1));
+        assert_eq!(s.write(c, b"c", quota, IDLE_MS), published(1, 1));
     }
 
     #[test]
