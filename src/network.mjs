@@ -50,6 +50,8 @@ export function registerWorker(db, input, cfg, now = Date.now(), owner = null) {
 
   const id = 'w_' + randomBytes(6).toString('hex');
   const token = randomBytes(24).toString('hex');
+  const tokenTtlMs = Math.max(0, Number(cfg?.workerTokenTtlSeconds ?? 30 * 24 * 60 * 60) * 1000);
+  const tokenExpiresAt = tokenTtlMs > 0 ? now + tokenTtlMs : null;
   // Cryptographic worker identity: an Ed25519 keypair is made once at registration.
   // The public key stays on the server. The private key is returned once to the worker.
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -57,14 +59,14 @@ export function registerWorker(db, input, cfg, now = Date.now(), owner = null) {
   const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
   ensureAccount(db, `worker:${id}`, 'worker', name);
   db.prepare(
-    `INSERT INTO workers(id, name, token_hash, cpu_cores, gpu_model, vram_mb, ram_mb, categories,
+    `INSERT INTO workers(id, name, token_hash, token_expires_at, cpu_cores, gpu_model, vram_mb, ram_mb, categories,
        max_cpu_pct, max_concurrent, bandwidth_kbps, allow_on_battery, status, last_seen, created_at, owner_id, gpus, public_key)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'online', ?, ?, ?, ?, ?)`
-  ).run(id, name, hashToken(token, cfg), cpuCores, gpuModel, vramMb, ramMb, JSON.stringify(categories),
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'online', ?, ?, ?, ?, ?)`
+  ).run(id, name, hashToken(token, cfg), tokenExpiresAt, cpuCores, gpuModel, vramMb, ramMb, JSON.stringify(categories),
     maxCpuPct, maxConcurrent, Math.max(0, Math.floor(Number(input?.bandwidthKbps ?? 0))),
     input?.allowOnBattery ? 1 : 0, now, now, owner ? String(owner).slice(0, 64) : null,
     gpus ? JSON.stringify(gpus).slice(0, 4000) : null, publicPem);
-  return { id, token, name, publicKey: publicPem, privateKey: privatePem };
+  return { id, token, name, publicKey: publicPem, privateKey: privatePem, tokenExpiresAt };
 }
 
 // Canonical string a worker signs for each request.
@@ -96,7 +98,7 @@ export function verifyWorkerRequest(db, workerId, method, path, timestamp, nonce
   return row;
 }
 
-export function authWorker(db, workerId, token, cfg, opts = {}) {
+export function authWorker(db, workerId, token, cfg, opts = {}, now = Date.now()) {
   // A verified signed request passes its worker row here.
   if (opts.worker) return opts.worker;
   if (cfg?.requireSignedWorkers) throw bad('Signed worker requests are required', 'UNAUTHORIZED');
@@ -108,18 +110,32 @@ export function authWorker(db, workerId, token, cfg, opts = {}) {
   if (given.length !== stored.length || !timingSafeEqual(given, stored)) {
     throw bad('Invalid worker token', 'UNAUTHORIZED');
   }
+  if (row.token_expires_at !== null && row.token_expires_at !== undefined && Number(row.token_expires_at) <= now) {
+    throw bad('Worker token expired', 'UNAUTHORIZED');
+  }
   return row;
 }
 
+// Issue a new token for an authenticated worker. Signed requests can rotate even an expired token.
+export function rotateWorkerToken(db, workerId, token, cfg, now = Date.now(), opts = {}) {
+  authWorker(db, workerId, token, cfg, opts, now);
+  const nextToken = randomBytes(24).toString('hex');
+  const ttlMs = Math.max(0, Number(cfg?.workerTokenTtlSeconds ?? 30 * 24 * 60 * 60) * 1000);
+  const expiresAt = ttlMs > 0 ? now + ttlMs : null;
+  db.prepare('UPDATE workers SET token_hash = ?, token_expires_at = ? WHERE id = ?')
+    .run(hashToken(nextToken, cfg), expiresAt, workerId);
+  return { token: nextToken, tokenExpiresAt: expiresAt };
+}
+
 export function heartbeat(db, workerId, token, cfg, now = Date.now(), opts = {}) {
-  authWorker(db, workerId, token, cfg, opts);
+  authWorker(db, workerId, token, cfg, opts, now);
   db.prepare('UPDATE workers SET last_seen = ? WHERE id = ?').run(now, workerId);
   return { ok: true, serverTime: now };
 }
 
 // Worker-driven pause/resume (the emergency stop is local and takes no server round trip).
 export function setWorkerStatus(db, workerId, token, cfg, status, now = Date.now(), opts = {}) {
-  authWorker(db, workerId, token, cfg, opts);
+  authWorker(db, workerId, token, cfg, opts, now);
   if (!['online', 'paused', 'stopped'].includes(status)) throw bad('status must be online, paused or stopped');
   db.prepare('UPDATE workers SET status = ?, last_seen = ? WHERE id = ?').run(status, now, workerId);
   return { ok: true, status };
@@ -322,7 +338,7 @@ function workerFits(worker, job, spec) {
 
 // Claim the best available unit for this worker. Returns null when there is no work.
 export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {}) {
-  const worker = authWorker(db, workerId, token, cfg, opts);
+  const worker = authWorker(db, workerId, token, cfg, opts, now);
   sweep(db, now, cfg); // expire stale leases and resolve finished units first
   if (!workerHasCapacity(db, worker, now)) return null;
 
@@ -401,7 +417,7 @@ function verifyDeterministic(category, spec, submitted) {
 }
 
 export function completeTask(db, workerId, token, taskId, payload, cfg, now = Date.now(), opts = {}) {
-  const worker = authWorker(db, workerId, token, cfg, opts);
+  const worker = authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
     const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
     if (!task) throw bad('Unknown task', 'NOT_FOUND');
@@ -439,7 +455,7 @@ export function completeTask(db, workerId, token, taskId, payload, cfg, now = Da
 }
 
 export function failTask(db, workerId, token, taskId, reason, cfg, now = Date.now(), opts = {}) {
-  authWorker(db, workerId, token, cfg, opts);
+  authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
     const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
     if (!task) throw bad('Unknown task', 'NOT_FOUND');

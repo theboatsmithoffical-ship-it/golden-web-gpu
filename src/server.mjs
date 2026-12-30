@@ -13,7 +13,7 @@ import { ensureAccount, balance, claimAllowance, history, TREASURY, toCredits, A
 import {
   registerWorker, heartbeat, setWorkerStatus, listWorkers, demandSnapshot, quoteJob, submitJob,
   getJob, listJobs, claimTask, completeTask, failTask, recoverSettlements, cancelJob, marketplace,
-  verifyWorkerRequest,
+  verifyWorkerRequest, rotateWorkerToken,
 } from './network.mjs';
 import { chat, status as modelStatus, MODES } from './models.mjs';
 import { buildAnalytics } from './analytics.mjs';
@@ -243,7 +243,7 @@ export function createServer({ db, cfg, env = process.env }) {
       try { return send(res, 201, registerWorker(db, body, cfg, Date.now(), user)); }
       catch (e) { throw new HttpError(400, e.message, e.code); }
     }
-    const wMatch = p.match(/^\/api\/workers\/([\w-]+)\/(heartbeat|status|claim)$/);
+    const wMatch = p.match(/^\/api\/workers\/([\w-]+)\/(heartbeat|status|claim|token\/rotate)$/);
     if (m === 'POST' && wMatch) {
       const [, workerId, action] = wMatch;
       const raw = await readRaw(req);
@@ -254,6 +254,7 @@ export function createServer({ db, cfg, env = process.env }) {
         if (action === 'heartbeat') return send(res, 200, heartbeat(db, workerId, token, cfg, Date.now(), opts));
         if (action === 'status') return send(res, 200, setWorkerStatus(db, workerId, token, cfg, body.status, Date.now(), opts));
         if (action === 'claim') return send(res, 200, { assignment: claimTask(db, workerId, token, cfg, Date.now(), opts) });
+        if (action === 'token/rotate') return send(res, 200, rotateWorkerToken(db, workerId, token, cfg, Date.now(), opts));
       } catch (e) {
         throw new HttpError(e.code === 'UNAUTHORIZED' ? 401 : 400, e.message, e.code);
       }

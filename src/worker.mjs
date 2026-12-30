@@ -57,9 +57,13 @@ export function executeAssignment(assignment, { memoryMb = 512, timeoutMs = 6000
   });
 }
 
-export function createWorker({ coordinator, workerId, token, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {} }) {
+export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {} }) {
   const base = coordinator.replace(/\/$/, '');
   let stopping = false;
+  let token = initialToken;
+  let tokenExpiresAt = initialTokenExpiresAt;
+  let rotating = false;
+  const ROTATE_LEAD_MS = 24 * 60 * 60 * 1000;
   const hostControls = createHostControls({ maxCpuPct: 50, maxConcurrent: 1 });
   const state = { tasksDone: 0, tasksFailed: 0, earningsMicro: 0, lastError: null, running: false };
 
@@ -88,6 +92,21 @@ export function createWorker({ coordinator, workerId, token, privateKey = null, 
     return json;
   }
 
+  async function maybeRotateToken() {
+    if (!token || !tokenExpiresAt || rotating) return;
+    if (Date.now() < Number(tokenExpiresAt) - ROTATE_LEAD_MS) return;
+    rotating = true;
+    try {
+      const rotated = await api('POST', `/api/workers/${workerId}/token/rotate`, {});
+      if (rotated?.token) {
+        token = rotated.token;
+        tokenExpiresAt = rotated.tokenExpiresAt ?? null;
+        await onTokenRotated?.({ token, tokenExpiresAt });
+      }
+    } catch { /* keep the current token and retry on the next loop */ }
+    finally { rotating = false; }
+  }
+
   async function beat() {
     await api('POST', `/api/workers/${workerId}/heartbeat`, {});
   }
@@ -98,6 +117,7 @@ export function createWorker({ coordinator, workerId, token, privateKey = null, 
     try {
       while (!stopping && state.tasksDone + state.tasksFailed < maxTasks) {
         if (!hostControls.canAcceptWork()) { await sleep(pollMs); continue; }
+        await maybeRotateToken();
         const now = Date.now();
         if (now - lastBeat >= heartbeatMs) {
           await beat(); lastBeat = now;
@@ -205,7 +225,7 @@ async function cli() {
       maxConcurrent: Number(opt('max-concurrent', 1)),
     };
     const registered = await registerWorkerAt(coordinator, info);
-    creds = { workerId: registered.id, token: registered.token, privateKey: registered.privateKey, coordinator };
+    creds = { workerId: registered.id, token: registered.token, tokenExpiresAt: registered.tokenExpiresAt ?? null, privateKey: registered.privateKey, coordinator };
     fs.mkdirSync(path.dirname(credsPath), { recursive: true });
     fs.writeFileSync(credsPath, JSON.stringify(creds, null, 2), { mode: 0o600 });
     console.log(`Registered worker ${registered.id} (${info.name}); credentials saved to ${credsPath}`);
@@ -214,6 +234,11 @@ async function cli() {
     coordinator,
     workerId: creds.workerId,
     token: creds.token,
+    tokenExpiresAt: creds.tokenExpiresAt || null,
+    onTokenRotated: (next) => {
+      creds = { ...creds, ...next };
+      try { fs.writeFileSync(credsPath, JSON.stringify(creds, null, 2), { mode: 0o600 }); } catch { /* keep running with the new token in memory */ }
+    },
     privateKey: creds.privateKey || null,
     pollMs: Number(opt('poll-ms', 300)),
     maxTasks: flag('forever') ? Infinity : Number(opt('max-tasks', 0)) || Infinity,

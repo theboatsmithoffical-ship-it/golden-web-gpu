@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS workers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL,
+  token_expires_at INTEGER,
   cpu_cores INTEGER NOT NULL,
   gpu_model TEXT,
   vram_mb INTEGER NOT NULL DEFAULT 0,
@@ -219,6 +220,7 @@ export function openDb(file = 'data/goldenweb.db') {
   try { db.exec('ALTER TABLE workers ADD COLUMN owner_id TEXT;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE workers ADD COLUMN gpus TEXT;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE workers ADD COLUMN public_key TEXT;'); } catch { /* column already exists */ }
+  try { db.exec('ALTER TABLE workers ADD COLUMN token_expires_at INTEGER;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE tasks ADD COLUMN deadline INTEGER;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE tasks ADD COLUMN input_hash TEXT;'); } catch { /* column already exists */ }
   try { db.exec('ALTER TABLE jobs ADD COLUMN spec_hash TEXT;'); } catch { /* column already exists */ }

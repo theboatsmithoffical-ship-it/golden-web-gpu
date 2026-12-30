@@ -14,6 +14,7 @@ export function loadConfig(env = process.env) {
     maxAttempts: Number(env.GW_MAX_ATTEMPTS || 3),
     sweepMs: Number(env.GW_SWEEP_MS || 2000),
     workerTokenPepper: env.GW_TOKEN_PEPPER || 'golden-web-dev-pepper',
+    workerTokenTtlSeconds: Number(env.GW_WORKER_TOKEN_TTL_SECONDS || 30 * 24 * 60 * 60),
     // Migration default: token auth works. Set to 1 to require signed worker requests.
     requireSignedWorkers: env.GW_REQUIRE_SIGNED_WORKERS === '1' || env.GW_REQUIRE_SIGNED_WORKERS === 'true',
     tlsCertPath: env.GW_TLS_CERT || '',
