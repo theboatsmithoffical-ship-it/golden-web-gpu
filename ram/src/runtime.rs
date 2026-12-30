@@ -1,6 +1,7 @@
 //! One boot, one worker, one owner of all live leases and object data.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use gw_ram_engine::discovery::{Policy, Telemetry};
@@ -15,6 +16,8 @@ use crate::objects::{ObjectStore, Publication, Write};
 pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 const MAX_RECEIPTS: usize = 512;
 const REPLAY_MS: u64 = 30_000;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 
 type Checked<T> = Result<T, &'static str>;
 type Reply = Checked<(Value, Vec<u8>)>;
@@ -95,10 +98,47 @@ struct Receipt {
     mutation: Option<Checked<Value>>,
 }
 
+#[derive(Default)]
+struct PressureGate {
+    last_sample: Option<Instant>,
+    blocked: bool,
+    healthy_since: Option<Instant>,
+}
+
+impl PressureGate {
+    fn due(&self, now: Instant) -> bool {
+        self.last_sample
+            .is_none_or(|last| now.saturating_duration_since(last) >= SAMPLE_INTERVAL)
+    }
+
+    // The first unsafe or unknown observation closes admission. Only a sequence
+    // of healthy observations spanning real elapsed time can reopen it. Never
+    // count a long sampling gap (e.g. after suspension) as evidence of recovery.
+    fn observe(&mut self, now: Instant, unsafe_now: bool) -> bool {
+        if unsafe_now {
+            self.blocked = true;
+            self.healthy_since = None;
+        } else if self.blocked {
+            if self
+                .last_sample
+                .is_some_and(|last| now.saturating_duration_since(last) > 2 * SAMPLE_INTERVAL)
+            {
+                self.healthy_since = None;
+            }
+            let since = *self.healthy_since.get_or_insert(now);
+            self.blocked = now.saturating_duration_since(since) < RECOVERY_WINDOW;
+        }
+        self.last_sample = Some(now);
+        self.blocked
+    }
+}
+
 pub(crate) struct Engine {
     boot_id: String,
     worker_id: Option<String>,
     policy: Policy,
+    sample: fn(&Policy, u64, u64, u64) -> Telemetry,
+    pressure: PressureGate,
     leases: Leases<ObjectStore>,
     recent: VecDeque<Receipt>,
 }
@@ -114,11 +154,15 @@ impl Engine {
             boot_id,
             worker_id: None,
             policy,
+            sample: Policy::report,
+            pressure: PressureGate::default(),
             leases: Leases::new(max_allocations, max_lifetime_ms),
             recent: VecDeque::new(),
         }
     }
 
+    // The IPC owner calls this on its 250 ms timeout as well as before each
+    // command, even while the pipe thread is blocked on a reader or writer.
     pub fn expire(&mut self, now_ms: u64) {
         self.leases.expire(now_ms);
         for store in self.leases.values_mut() {
@@ -131,6 +175,9 @@ impl Engine {
         {
             self.recent.pop_front();
         }
+        if self.pressure.due(Instant::now()) {
+            self.telemetry();
+        }
     }
 
     fn telemetry(&mut self) -> Telemetry {
@@ -140,7 +187,12 @@ impl Engine {
             used += store.used();
             staged += store.staged();
         }
-        self.limit_offer(self.policy.report(self.leases.reserved(), used, staged))
+        let mut report = (self.sample)(&self.policy, self.leases.reserved(), used, staged);
+        if self.pressure.observe(Instant::now(), report.pressure) {
+            report.pressure = true;
+            report.contributable_bytes = 0;
+        }
+        self.limit_offer(report)
     }
 
     fn limit_offer(&self, mut report: Telemetry) -> Telemetry {
@@ -294,6 +346,9 @@ impl Engine {
                 let expires = fields.deadline("newExpiresAt")?;
                 fields.finish()?;
                 let bytes = self.leases.get_mut(id, now_ms)?.1;
+                // Drain on existing deadlines (at most one 300 s TTL) without
+                // disrupting reads, deletes, release or local expiry.
+                self.admission()?;
                 let lease_version = self.leases.renew(id, expires, now_ms)?;
                 self.reservation(
                     Identity {
