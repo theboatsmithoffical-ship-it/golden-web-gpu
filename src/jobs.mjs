@@ -16,12 +16,47 @@ export function resultHash(result) {
   return createHash('sha256').update(canonicalJson(result)).digest('hex');
 }
 
+const MAX_ITERATIONS = 5_000_000;
+
+function iteratedDigest(value, count) {
+  let h = createHash('sha256').update(value);
+  for (let i = 1; i < count; i++) h = createHash('sha256').update(h.digest());
+  return h.digest('hex');
+}
+
+// Only unambiguous, splittable jobs qualify. Ordinary execution retains its
+// historical iteration coercion and clamping, including for non-integer inputs.
+export function sha256CheckpointIterations(spec) {
+  const { iterations = 1000 } = spec ?? {};
+  return spec?.op === 'sha256_iter' && Number.isSafeInteger(iterations) &&
+    iterations >= 2 && iterations <= MAX_ITERATIONS ? iterations : 0;
+}
+
+// Supervisor-only runner protocol, deliberately not an operation in OPS_FN.
+// Hex is confined to the JSON pipes; each iteration hashes raw digest bytes.
+export function runSha256Slice(spec, slice) {
+  const iterations = sha256CheckpointIterations(spec);
+  const { phase, progress, stateHex } = slice ?? {};
+  if (!Number.isSafeInteger(progress) || progress <= 0 || progress >= iterations) {
+    throw new Error('Invalid SHA-256 slice boundary');
+  }
+  if (phase === 'prefix' && Object.keys(slice).length === 2) {
+    const { input = 'golden-web' } = spec;
+    return { progress, stateHex: iteratedDigest(String(input), progress) };
+  }
+  if (phase !== 'suffix' || Object.keys(slice).length !== 3 ||
+      typeof stateHex !== 'string' || !/^[a-f0-9]{64}$/.test(stateHex)) {
+    throw new Error('Invalid SHA-256 slice state');
+  }
+  const digest = iteratedDigest(Buffer.from(stateHex, 'hex'), iterations - progress);
+  const result = { digest, iterations };
+  return { result, hash: resultHash(result) };
+}
+
 const OPS_FN = {
   sha256_iter({ input = 'golden-web', iterations = 1000 }) {
-    const n = Math.min(Math.max(1, Number(iterations) | 0), 5_000_000);
-    let h = createHash('sha256').update(String(input));
-    for (let i = 1; i < n; i++) h = createHash('sha256').update(h.digest());
-    return { digest: h.digest('hex'), iterations: n };
+    const n = Math.min(Math.max(1, Number(iterations) | 0), MAX_ITERATIONS);
+    return { digest: iteratedDigest(String(input), n), iterations: n };
   },
   mandelbrot({ width = 64, height = 64, iterations = 200 }) {
     const w = Math.min(Math.max(1, Number(width) | 0), 512);
