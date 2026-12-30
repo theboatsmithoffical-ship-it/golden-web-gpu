@@ -3,6 +3,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { resolveTls } from './tls.mjs';
+import { createRamCoordinator } from './ram/coordinator.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -435,6 +436,8 @@ export function createServer({ db, cfg, env = process.env }) {
   const tlsOpts = resolveTls(cfg, env);
   const requestHandler = async (req, res) => {
     try {
+      // The signed binary request must reach the RAM handler before JSON parsing.
+      if (req.url.startsWith('/api/ram/') && await ram.handle(req, res)) return;
       await route(req, res);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
@@ -446,6 +449,15 @@ export function createServer({ db, cfg, env = process.env }) {
   const server = tlsOpts
     ? https.createServer(tlsOpts, requestHandler)
     : http.createServer(requestHandler);
+  const ram = createRamCoordinator({ db, cfg, env, tlsOpts });
+  if (env.GW_RAM_ENABLED === '1') {
+    // 'close' fires only after active responses finish. Wake long polls first.
+    const close = server.close;
+    server.close = function (...args) {
+      ram.close();
+      return close.apply(this, args);
+    };
+  }
 
   const timer = setInterval(() => {
     try { recoverSettlements(db, Date.now(), cfg); } catch (e) { console.error('[sweep]', redactString(e.message)); }
@@ -453,6 +465,7 @@ export function createServer({ db, cfg, env = process.env }) {
   timer.unref?.();
   server.on('close', () => {
     clearInterval(timer);
+    ram.close();
     try { mcp.toolIntegration?.close?.(); } catch { /* ignore */ }
   });
   return server;
