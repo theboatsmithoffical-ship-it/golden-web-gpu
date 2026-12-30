@@ -11,7 +11,7 @@ import { integer, reportError } from './ram-client-config.mjs';
 const usage = `Usage: node scripts/ram-stress.mjs [--cycles N] [--crashes N]
 Run npm run ram:build first (or set GW_RAM_BIN). Requires OpenSSL.
 Ephemeral verified HTTPS on loopback only. Uses a 32 MiB logical offer, two
-competing jobs and a separate minimum-free policy probe. No host memory load.
+competing jobs and a separate pressure probe using a minimum-free policy only.
   --cycles   1..100 allocation, generation and abandoned-upload cycles (default 12)
   --crashes  1..4 confirmed-holder crash/recovery rounds (default 2)
 Also checks expiry and orderly withdrawal. Prints one JSON summary; failures
@@ -49,17 +49,20 @@ async function pressureProbe(engine, bootId) {
     t.reservedBytes === 0 && t.usedBytes === 0 && t.stagedBytes === 0, 'pressure policy');
 }
 
+function ledger(net) {
+  return net.db.prepare(`SELECT
+    (SELECT count(*) FROM ram_providers WHERE active=1) AS providers,
+    (SELECT count(*) FROM ram_allocations WHERE status='active') AS allocations,
+    (SELECT count(*) FROM ram_objects) AS objects,
+    (SELECT count(*) FROM ram_receipts WHERE outcome IS NULL) AS pending,
+    (SELECT coalesce(sum(pending_bytes),0) FROM ram_receipts) AS pendingBytes`).get();
+}
+
 async function exercise(net, probe, report, signal) {
   const { workerId, capacityBytes, client } = net;
   const { totals, denials, peak, cleanup } = report;
   const contenders = [client, net.clientFor({ jobId: net.otherJobId })];
   const slot = { workerId, bytes: 2 * size, ttlMs: limitsMs.lease };
-  const ledger = net.db.prepare(`SELECT
-    (SELECT count(*) FROM ram_providers WHERE active=1) AS providers,
-    (SELECT count(*) FROM ram_allocations WHERE status='active') AS allocations,
-    (SELECT count(*) FROM ram_objects) AS objects,
-    (SELECT count(*) FROM ram_receipts WHERE outcome IS NULL) AS pending,
-    (SELECT coalesce(sum(pending_bytes),0) FROM ram_receipts) AS pendingBytes`);
 
   function usage(reserved, used = 0, staged = 0) {
     const t = net.telemetry();
@@ -69,12 +72,12 @@ async function exercise(net, probe, report, signal) {
     totals.samples++;
     check(t.capacityBytes === capacityBytes && t.reservedBytes === reserved && t.usedBytes === used &&
       t.stagedBytes === staged && used + staged <= reserved && t.contributableBytes <= capacityBytes - reserved,
-    'provider accounting');
+      'provider accounting');
   }
 
   function clean(providers = 1) {
     usage(0);
-    const state = cleanup.ledger = ledger.get();
+    const state = ledger(net);
     check(state.providers === providers && !state.allocations && !state.objects && !state.pending &&
       !state.pendingBytes, 'coordinator accounting');
     cleanup.zeroChecks++;
@@ -147,6 +150,7 @@ async function exercise(net, probe, report, signal) {
       else data = bytes;
       object.generation = g;
       totals.churnGenerations++;
+      totals.acceptedWriteBytes += bytes.length;
       usage(capacityBytes, size);
       await verify(owner, object, data);
     }
@@ -160,12 +164,14 @@ async function exercise(net, probe, report, signal) {
       chunkSha256: hash('sha256', chunk, 'hex'), uploadSha256: hash('sha256', replacement, 'hex'),
     }, chunk);
     check(result.published === false && result.nextOffset === chunk.length, 'staging');
+    totals.acceptedWriteBytes += chunk.length;
     usage(capacityBytes, size, chunk.length);
     // Exactly one byte remains. Fill it, then force a one-byte overrun. Both
     // committed objects must survive the refusal and the incomplete PUT.
     const last = { ...fence, objectId: randomUUID(), generation: 1 };
     const original = Buffer.of(1);
     await owner.create({ ...last, generation: 0 }, original);
+    totals.acceptedWriteBytes += original.length;
     usage(capacityBytes, size + 1, chunk.length);
     await refused(owner.put(last, Buffer.of(2)), 'overwrite', 'CAPACITY');
     await verify(owner, last, original);
@@ -203,6 +209,7 @@ async function exercise(net, probe, report, signal) {
     const data = Buffer.alloc(4096, fill);
     const ack = await client.create({ ...lease, objectId, generation: 0 }, data);
     check(ack.published && ack.generation === 1, 'publication');
+    totals.acceptedWriteBytes += data.length;
     const read = { ...lease, objectId, generation: 1, offset: 0, length: data.length };
     await verify(client, read, data);
     return { lease, read, data };
@@ -256,6 +263,7 @@ async function exercise(net, probe, report, signal) {
   report.confirmedFrames = net.db.prepare(`SELECT sum(operations) AS operations, sum(written_bytes) AS writtenBytes,
     sum(read_bytes) AS readBytes FROM ram_allocations`).get();
   check(report.confirmedFrames.readBytes === totals.verifiedBytes, 'read accounting');
+  check(report.confirmedFrames.writtenBytes === totals.acceptedWriteBytes, 'write accounting');
 }
 
 async function run(requested) {
@@ -263,8 +271,8 @@ async function run(requested) {
   const children = directChildren();
   const report = {
     topology: 'loopback-https', platform: process.platform, node: process.version, requested, limitsMs,
-    phase: 'startup', cycles: 0, payloadBytes: size, contenders: 2, recoveryMs: [], failures: [],
-    totals: { allocations: 0, releases: 0, churnGenerations: 0, verifiedReads: 0, verifiedBytes: 0,
+    phase: 'startup', cycles: 0, churn: null, payloadBytes: size, contenders: 2, recoveryMs: [], failures: [],
+    totals: { allocations: 0, releases: 0, churnGenerations: 0, acceptedWriteBytes: 0, verifiedReads: 0, verifiedBytes: 0,
       abandonedReclaimed: 0, crashes: 0, samples: 0 },
     denials: { pressure: 0, lastSlot: 0, full: 0, generation: 0, overwrite: 0, boot: 0, expired: 0, withdrawn: 0 },
     peak: { reservedBytes: 0, usedBytes: 0, stagedBytes: 0 },
@@ -305,6 +313,8 @@ async function run(requested) {
     report.phase = 'cleanup';
     const close = performance.now();
     const { cleanup } = report;
+    // Capture outstanding charges even if a cycle failed after a prior clean one.
+    try { if (net) cleanup.ledger = ledger(net); } catch (error) { fail(error); }
     // Both closes have their own forced-child fallback. Keep a final deadline
     // in case an OS close event or a server socket never completes.
     const timeout = Promise.withResolvers();
@@ -330,7 +340,12 @@ async function run(requested) {
   report.failureCount = report.failures.length;
   report.ok = report.failureCount === 0;
   console.log(JSON.stringify(report));
-  if (!report.ok) process.exitCode = 1;
+  if (!report.ok) {
+    process.exitCode = 1;
+    // A failed close can leave a referenced socket even after its deadline.
+    // Let stdout drain and normal exit win unless something still holds us open.
+    setTimeout(() => process.exit(1), 1000).unref();
+  }
 }
 
 async function main() {
