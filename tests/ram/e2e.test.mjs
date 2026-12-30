@@ -12,6 +12,10 @@ const missing = { code: 'NOT_FOUND', status: 404 };
 const forbidden = { code: 'FORBIDDEN', status: 403 };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+function writeChunk(client, upload, chunkOffset, bytes) {
+  return client.call({ ...upload, chunkOffset, chunkSha256: sha256(bytes) }, bytes);
+}
+
 async function network(t) {
   const net = await startRamNetwork();
   t.after(net.close);
@@ -29,13 +33,14 @@ function usage(net, reserved, used = 0, staged = 0) {
 }
 
 async function verify(client, object, generation, expected) {
+  const objectSha256 = sha256(expected);
   assert.deepEqual(await client.metadata(object), {
-    objectId: object.objectId, generation, sizeBytes: expected.length,
+    objectId: object.objectId, generation, sizeBytes: expected.length, objectSha256,
   });
   const bytes = await client.get({ ...object, generation, offset: 0, length: expected.length });
   assert.ok(Buffer.isBuffer(bytes));
   assert.equal(bytes.length, expected.length);
-  assert.equal(sha256(bytes), sha256(expected));
+  assert.equal(sha256(bytes), objectSha256);
   assert.ok(bytes.equals(expected));
 }
 
@@ -54,7 +59,7 @@ test('RAM HTTPS: multi-chunk create, cross-boundary patch, replacement and delet
   const object = { ...lease, objectId };
   const input = randomBytes(600 * 1024);
   assert.deepEqual(await client.create({ ...object, generation: 0 }, input), {
-    published: true, objectId, generation: 1, sizeBytes: input.length,
+    published: true, objectId, generation: 1, sizeBytes: input.length, objectSha256: sha256(input),
   });
   usage(net, bytes, input.length);
   await verify(client, object, 1, input);
@@ -64,7 +69,7 @@ test('RAM HTTPS: multi-chunk create, cross-boundary patch, replacement and delet
   const expected = Buffer.from(input);
   patch.copy(expected, offset);
   assert.deepEqual(await client.patch({ ...object, generation: 1, offset }, patch), {
-    published: true, objectId, generation: 2, sizeBytes: input.length,
+    published: true, objectId, generation: 2, sizeBytes: input.length, objectSha256: sha256(expected),
   });
   usage(net, bytes, input.length);
   await assert.rejects(client.get({ ...object, generation: 1, offset, length: 1 }), stale);
@@ -77,7 +82,7 @@ test('RAM HTTPS: multi-chunk create, cross-boundary patch, replacement and delet
 
   const replacement = randomBytes(CHUNK + 37);
   assert.deepEqual(await client.put({ ...object, generation: 2 }, replacement), {
-    published: true, objectId, generation: 3, sizeBytes: replacement.length,
+    published: true, objectId, generation: 3, sizeBytes: replacement.length, objectSha256: sha256(replacement),
   });
   usage(net, bytes, replacement.length);
   await assert.rejects(client.delete({ ...object, generation: 2 }), stale);
@@ -88,6 +93,42 @@ test('RAM HTTPS: multi-chunk create, cross-boundary patch, replacement and delet
   await assert.rejects(client.create({ ...object, generation: 0 }, Buffer.alloc(1)), conflict);
   assert.deepEqual(await client.release(lease), { released: true });
   assert.equal(net.allocationStatus(lease.allocationId), 'released');
+  usage(net, 0);
+});
+
+test('RAM HTTPS: a bad assembled digest discards staging and preserves the prior version', async t => {
+  const net = await network(t);
+  const { client } = net;
+  const original = randomBytes(4096);
+  const replacement = randomBytes(CHUNK + 31);
+  const lease = await client.reserve({ bytes: original.length + replacement.length, ttlMs });
+  const { allocationId, bootId, leaseVersion } = lease;
+  const object = { allocationId, bootId, leaseVersion, objectId: randomUUID() };
+  await client.create({ ...object, generation: 0 }, original);
+
+  // Both chunks carry correct individual hashes and the same incorrect upload hash.
+  const put = {
+    op: 'put', ...object, generation: 1, offset: 0, totalBytes: replacement.length,
+    uploadId: randomUUID(), uploadSha256: sha256(original),
+  };
+  const pending = await writeChunk(client, put, 0, replacement.subarray(0, CHUNK));
+  assert.deepEqual(pending.result, { published: false, uploadId: put.uploadId, nextOffset: CHUNK });
+  usage(net, lease.bytes, original.length, CHUNK);
+  await assert.rejects(writeChunk(client, put, CHUNK, replacement.subarray(CHUNK)),
+    { code: 'INVALID', status: 400 });
+  usage(net, lease.bytes, original.length);
+  await verify(client, object, 1, original);
+
+  // A new upload must be able to spend the entire reclaimed staging budget.
+  await client.put({ ...object, generation: 1 }, replacement);
+  await verify(client, object, 2, replacement);
+  const offset = CHUNK - 3, length = 8;
+  const slice = replacement.subarray(offset, offset + length);
+  const range = await client.call({ op: 'get', ...object, generation: 2, offset, length });
+  assert.ok(range.bytes.equals(slice));
+  assert.equal(range.result.chunkSha256, sha256(slice));
+  assert.equal(range.result.objectSha256, sha256(replacement));
+  await client.release(lease);
   usage(net, 0);
 });
 
@@ -138,29 +179,35 @@ test('RAM HTTPS: staged writes are invisible, quota-bound and idempotent through
   const object = { ...fence, objectId: randomUUID() };
   const create = {
     op: 'create', ...object, generation: 0, offset: 0, totalBytes: data.length,
-    uploadId: randomUUID(), chunkOffset: 0, requestId: randomUUID(),
+    uploadId: randomUUID(), uploadSha256: sha256(data), requestId: randomUUID(),
   };
   const first = data.subarray(0, CHUNK);
-  const pending = await client.call(create, first);
+  const pending = await writeChunk(client, create, 0, first);
   assert.deepEqual(pending.result, { published: false, uploadId: create.uploadId, nextOffset: CHUNK });
-  assert.deepEqual(await client.call(create, first), pending);
+  assert.deepEqual(await writeChunk(client, create, 0, first), pending);
   usage(net, bytes, 0, CHUNK);
   await assert.rejects(client.metadata(object), missing);
   await assert.rejects(client.get({ ...object, generation: 1, offset: 0, length: 1 }), missing);
 
-  const finish = { ...create, chunkOffset: CHUNK, requestId: randomUUID() };
+  const finish = { ...create, requestId: randomUUID() };
   const last = data.subarray(CHUNK);
-  const published = await client.call(finish, last);
-  assert.deepEqual(published.result, { published: true, objectId: object.objectId, generation: 1, sizeBytes: data.length });
-  assert.deepEqual(await client.call(finish, last), published);
+  const published = await writeChunk(client, finish, CHUNK, last);
+  assert.deepEqual(published.result, {
+    published: true, objectId: object.objectId, generation: 1, sizeBytes: data.length, objectSha256: sha256(data),
+  });
+  assert.deepEqual(await writeChunk(client, finish, CHUNK, last), published);
   const changed = Buffer.from(last);
   changed[0] ^= 1;
-  await assert.rejects(client.call(finish, changed), conflict);
+  const altered = { ...finish, uploadSha256: sha256(Buffer.concat([first, changed])) };
+  await assert.rejects(writeChunk(client, altered, CHUNK, changed), conflict);
   usage(net, bytes, data.length);
 
-  const put = { op: 'put', ...object, generation: 1, offset: 0, totalBytes: 64, uploadId: randomUUID() };
   const next = randomBytes(64);
-  const staged = await client.call({ ...put, chunkOffset: 0 }, next.subarray(0, 40));
+  const put = {
+    op: 'put', ...object, generation: 1, offset: 0, totalBytes: next.length,
+    uploadId: randomUUID(), uploadSha256: sha256(next),
+  };
+  const staged = await writeChunk(client, put, 0, next.subarray(0, 40));
   assert.deepEqual(staged.result, { published: false, uploadId: put.uploadId, nextOffset: 40 });
   usage(net, bytes, data.length, 40);
   // Only 24 bytes remain: the 40 staged bytes count alongside the old version.
@@ -169,12 +216,12 @@ test('RAM HTTPS: staged writes are invisible, quota-bound and idempotent through
   await assert.rejects(client.put({ ...object, generation: 1 }, Buffer.alloc(1)), conflict);
   await verify(client, object, 1, data);
   usage(net, bytes, data.length, 40);
-  await client.call({ ...put, chunkOffset: 40 }, next.subarray(40));
+  await writeChunk(client, put, 40, next.subarray(40));
   usage(net, bytes, next.length);
   await verify(client, object, 2, next);
 
   // Release with another incomplete upload, retry the exact frame, then verify reclamation.
-  await client.call({ ...put, generation: 2, uploadId: randomUUID(), chunkOffset: 0 }, first.subarray(0, 8));
+  await writeChunk(client, { ...put, generation: 2, uploadId: randomUUID() }, 0, next.subarray(0, 8));
   usage(net, bytes, next.length, 8);
   const release = { op: 'release', ...fence, requestId: randomUUID() };
   const ack = await client.call(release);
