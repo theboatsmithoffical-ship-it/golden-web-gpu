@@ -5,6 +5,7 @@ Requester → HTTPS coordinator → worker-initiated HTTPS relay → private Rus
 ## Configuration
 
 - Coordinator: `GW_RAM_ENABLED=1` enables routes (otherwise 404). `GW_RAM_REQUESTERS` is a JSON file path. Use existing `GW_TLS_CERT`/`GW_TLS_KEY` or `GW_TLS_SELF_SIGNED`. Fail startup on invalid enabled configuration.
+- Coordinator quotas: `GW_RAM_MAX_REQUESTER_BYTES` per principal and `GW_RAM_MAX_JOB_BYTES` per `(principal,jobId)` are positive decimal safe integers, each defaulting to `Number.MAX_SAFE_INTEGER`. Count pending and active reservations across all workers. Reject a reserve that would exceed either limit with `CAPACITY` even when a worker has room.
 - Worker: `--ram` / `GW_RAM_ENABLED=1`, `--ram-mb` / `GW_RAM_MB` (positive integer MiB), `--ram-bin` / `GW_RAM_BIN` (executable path), `--ram-min-free-mb` / `GW_RAM_MIN_FREE_MB` (default 512). CLI overrides environment.
 - Provider mode: add `--ram-only` to `--ram` or `GW_RAM_ENABLED=1`. The worker pauses its compute slot before hello and runs the RAM relay without claiming compute tasks.
 - Require verified HTTPS **from enrollment**, including registration, reconnect and relay. Use `--coordinator`, `--ca` / `GW_TLS_CA`; reject HTTP, redirects, insecure flags/environment and credentials from another origin.
@@ -52,14 +53,18 @@ Create requires unused ID and generation 0. Put replaces an existing object. Pat
 
 `ram/Cargo.toml`, binary `gw-ram-engine[.exe]`, private child without listener. Args `--boot-id UUID --capacity-bytes N --min-free-bytes N`; optional `--max-percent`, `--max-allocations`, `--max-pressure-pct`, `--max-lifetime-ms` each take an integer.
 
-Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise IPC header is the poll command itself: requester fields plus `{commandId,principal,bootId}`; reserve adds `{allocationId,leaseVersion:1,expiresAt}`, renew adds `{newExpiresAt}`.
+Local IPC `{op:"stats",bootId,commandId}` samples telemetry. Otherwise the IPC header is the poll command: requester fields plus `{commandId,principal,bootId}`. On reserve, `workerId` is optional for the requester; the coordinator always dispatches `{workerId,allocationId,leaseVersion:1,expiresAt}` for the selected worker. Renew adds `{newExpiresAt}`.
 
 - hello `{bootId,telemetry}` → `{ok:true,result:{accepted:true}}`. Fresh engine boot retires previous boot and allocations; reject retired boots.
 - poll `{bootId,telemetry}` → `{ok:true,result:{command}}` plus optional raw payload; `command:null` after 10 seconds idle.
 - result request **and IPC reply** `{bootId,commandId,ok,result?,code?,error?,telemetry}` plus optional get bytes. HTTP acknowledgement `{ok:true,result:{accepted:true}}`.
 - bye: on shutdown after hello, send signed `POST /api/ram/v1/worker/:workerId/bye` with `{bootId}` → `{ok:true,result:{accepted:true}}`. Retire only the matching boot and its allocations.
 
-Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases. Pressure boolean true forces zero contribution; reject reserve/write, allow cleanup. No placement on samples older than 25 seconds. Fail closed on engine death, invalid frames or uncertain state.
+Telemetry `{capacityBytes,reservedBytes,usedBytes,stagedBytes,pressure,totalBytes,availableBytes,hostUsedBytes,contributableBytes,swapUsedBytes,platform,arch,sampledAt,pressurePct}`; swap nullable, extra fields allowed. Refresh after every mutation including writes and releases.
+
+Only signed hello, poll and result reports require `telemetry.reportSeq`. The relay adds this positive safe integer, strictly increasing across reports within a boot; raw Rust IPC needs no sequence. Order reports by sequence, allowing equal `sampledAt` timestamps. Require receipt freshness separately: no placement 25 seconds after the last accepted report.
+
+Under pressure or probe failure, `contributableBytes` is zero. Live reservations may remain even if `capacityBytes` falls to zero. Block new reservations and writes; allow cleanup, including delete and release. Exhausted lease slots independently force a zero offer even with free memory. Fail closed on engine death, invalid frames or uncertain state.
 
 One outstanding command per worker, 15-second deadline. Fence principal/job, boot, live lease/version and generation at coordinator and engine. Expire locally even disconnected. Deduplicate mutations by `(principal,jobId,requestId)` and exact request digest; identical retries return recorded outcomes, differing reuse conflicts. Redelivery preserves `commandId`; engine deduplicates. Acknowledge mutations only after matching success.
 
