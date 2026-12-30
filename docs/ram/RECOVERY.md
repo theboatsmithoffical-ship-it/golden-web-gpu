@@ -1,9 +1,10 @@
-# RAM recovery (M4)
+# RAM recovery
 
-**Keep an authorized external copy.** Only the worker's Rust process owns the volatile bytes. SQLite holds control metadata. Provision the requester's key, principal and allowed `jobIds` in `GW_RAM_REQUESTERS`; a RAM job namespace cannot be recovered from the legacy compute table. Automatic checkpoint recovery and reassignment are future M6 work.
+**Keep an authorized external copy.** Only the provider's Rust process owns the volatile objects. SQLite holds RAM control metadata. Provision the requester's key, principal and allowed `jobIds` in `GW_RAM_REQUESTERS`; a RAM job namespace cannot be recovered from the legacy compute table.
 
 ## Incident response — [v1 protocol](PROTOCOL.md)
 
+- **Compute worker loss:** [M6 checkpoint resume](CHECKPOINTS.md) is limited to `sha256_iter` jobs with one unit and one replica, explicitly bound before execution. A replacement worker can resume from a valid checkpoint on the surviving provider. Otherwise recompute from the original input at iteration zero. The legacy SQLite `checkpoints.state` disk store is separate and provides no fallback for RAM objects.
 - **Dropped ACK or timeout:** The 15-second command deadline does not prove failure. Retry the identical frame with the same `requestId`, principal and job, but a fresh timestamp, nonce and signature. The coordinator must replay the recorded outcome; changed content under that ID conflicts. Relay redelivery keeps `commandId`. Use a new `requestId` for each new operation, including each new chunk. A replayed success does not prove the lease is still live.
 - **Network interruption:** A shutdown `bye` is best effort; silence does not release capacity. Exclude telemetry older than 25 seconds from placement. Resume only after confirming the same `bootId`, live `allocationId`, current `leaseVersion` and object `generation`. Never count uncertain capacity as free or let old and replacement writers both serve the job.
 - **Owner withdrawal:** Host pause or disconnect, reduced host limits, schedule expiry, a `gw-ram-stop` message or loss of the owner IPC channel can revoke RAM. `resume()` affects only compute. Restart the worker under an eligible policy and follow the new-boot procedure below.
