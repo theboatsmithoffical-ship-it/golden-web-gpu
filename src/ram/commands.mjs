@@ -53,18 +53,12 @@ export function validateCommand(header, bytes = EMPTY) {
   for (const key of Reflect.ownKeys(header)) {
     if (key !== 'op' && !Object.hasOwn(fields, key)) invalid('Unknown command field');
   }
-  const ids = new Set();
   for (const [key, check] of Object.entries(fields)) {
     if (!Object.hasOwn(header, key)) {
       if (key === 'workerId') continue;
       invalid(`Missing ${key}`);
     }
-    const value = header[key];
-    if (!check(value)) invalid(`Invalid ${key}`);
-    if (check === validId) {
-      if (ids.has(value)) invalid(`Repeated identity in ${key}`);
-      ids.add(value);
-    }
+    if (!check(header[key])) invalid(`Invalid ${key}`);
   }
 
   if (!(bytes instanceof Uint8Array)) invalid('Expected a byte payload');
@@ -107,7 +101,7 @@ export function validateTelemetry(t) {
     invalid('Inconsistent RAM accounting');
   }
   for (const [key, check] of Object.entries(hostFields)) {
-    if (Object.hasOwn(t, key) && !check(t[key])) invalid(`Invalid ${key}`);
+    if (!Object.hasOwn(t, key) || !check(t[key])) invalid(`Invalid ${key}`);
   }
   return t;
 }
