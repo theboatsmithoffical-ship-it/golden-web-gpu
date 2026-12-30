@@ -442,10 +442,37 @@ mod tests {
         lease_version: 1,
     };
 
-    // Seed a live lease directly so tests never depend on the host's free RAM.
-    // A disabled admission policy still permits reads and cleanup.
+    // Inject a fixed pool so pressure transitions never depend on real host load.
+    fn healthy(_: &Policy, reserved: u64, used: u64, staged: u64) -> Telemetry {
+        Telemetry {
+            capacity_bytes: 256,
+            reserved_bytes: reserved,
+            used_bytes: used,
+            staged_bytes: staged,
+            contributable_bytes: 256 - reserved,
+            total_bytes: 1024,
+            available_bytes: 1024,
+            host_used_bytes: 0,
+            swap_used_bytes: None,
+            pressure_pct: 0,
+            pressure: false,
+            sampled_at: 1,
+            platform: "test".into(),
+            arch: "test".into(),
+        }
+    }
+
+    fn unsafe_sample(policy: &Policy, reserved: u64, used: u64, staged: u64) -> Telemetry {
+        Telemetry {
+            pressure: true,
+            contributable_bytes: 0,
+            ..healthy(policy, reserved, used, staged)
+        }
+    }
+
     fn engine() -> Engine {
         let mut engine = Engine::new("boot".into(), Policy::default(), 2, 300_000);
+        engine.sample = healthy;
         engine.worker_id = Some("worker".into());
         engine.leases.reserve(ID, 64, 60_000, 0, 64).unwrap();
         engine
@@ -469,6 +496,54 @@ mod tests {
     }
 
     #[test]
+    fn recovery_requires_elapsed_time_and_resets_on_a_bad_or_missing_sample() {
+        let start = Instant::now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut gate = PressureGate::default();
+        assert!(gate.due(start));
+        assert!(!gate.observe(start, false));
+        assert!(!gate.due(start + Duration::from_millis(250)));
+        assert!(gate.due(at(1)));
+        assert!(gate.observe(at(1), true));
+        for _ in 0..1000 {
+            assert!(gate.observe(at(2), false));
+        }
+        // Neither a gap longer than the window nor an interrupted sequence counts.
+        assert!(gate.observe(at(12), false));
+        for second in 13..=16 {
+            assert!(gate.observe(at(second), false));
+        }
+        assert!(gate.observe(at(17), true));
+        for second in 18..=22 {
+            assert!(gate.observe(at(second), false));
+        }
+        assert!(!gate.observe(at(23), false));
+    }
+
+    #[test]
+    fn idle_pressure_survives_a_good_poll_and_drains_on_the_original_deadline() {
+        let mut engine = engine();
+        engine.sample = unsafe_sample;
+        engine.expire(1); // idle timer with no requests or relay traffic
+        engine.sample = healthy;
+        let stats = json!({"op":"stats", "commandId":"stats"});
+        let recovering = send(&mut engine, stats, &[], 2);
+        assert_eq!(recovering["telemetry"]["pressure"], true);
+        assert_eq!(recovering["telemetry"]["contributableBytes"], 0);
+        let reserve = json!({"op":"reserve", "commandId":"new", "leaseVersion":1,
+            "ttlMs":60_000, "expiresAt":60_000, "workerId":"worker", "bytes":1});
+        assert_eq!(send(&mut engine, reserve, &[], 3)["code"], "PRESSURE");
+        engine.sample = unsafe_sample;
+        let renew = json!({"op":"renew", "commandId":"extend", "leaseVersion":1,
+            "ttlMs":90_000, "newExpiresAt":90_000});
+        assert_eq!(send(&mut engine, renew, &[], 4)["code"], "PRESSURE");
+        engine.expire(59_999);
+        assert_eq!(engine.leases.reserved(), 64);
+        engine.expire(60_000);
+        assert_eq!(engine.leases.reserved(), 0);
+    }
+
+    #[test]
     fn last_slot_withdraws_only_new_offers_until_release() {
         let mut engine = engine();
         let other = Identity {
@@ -477,14 +552,12 @@ mod tests {
         };
         engine.leases.reserve(other, 64, 60_000, 0, 64).unwrap();
 
-        // Hold available byte headroom constant regardless of the test host.
-        let mut healthy = engine.telemetry();
-        healthy.capacity_bytes = 256;
-        healthy.pressure = false;
-        healthy.contributable_bytes = 128;
-        let full = engine.limit_offer(healthy.clone());
-        assert_eq!(full.contributable_bytes, 0);
-        assert!(!full.pressure);
+        let write = json!({"op":"create", "commandId":"write", "objectId":"a", "leaseVersion":1,
+            "generation":0, "uploadId":"u", "totalBytes":1, "offset":0, "chunkOffset":0});
+        let written = send(&mut engine, write, b"a", 0);
+        assert_eq!(written["result"]["published"], true);
+        assert_eq!(written["telemetry"]["contributableBytes"], 0);
+        assert_eq!(written["telemetry"]["pressure"], false);
 
         let renew = json!({"op":"renew", "commandId":"renew", "leaseVersion":1,
             "ttlMs":90_000, "newExpiresAt":90_000});
@@ -495,8 +568,7 @@ mod tests {
         let release = json!({"op":"release", "commandId":"free", "leaseVersion":2});
         let released = send(&mut engine, release, &[], 2);
         assert_eq!(released["telemetry"]["reservedBytes"], 64);
-        healthy.reserved_bytes = 64;
-        assert_eq!(engine.limit_offer(healthy).contributable_bytes, 128);
+        assert_eq!(released["telemetry"]["contributableBytes"], 192);
     }
 
     #[test]
@@ -555,6 +627,7 @@ mod tests {
     #[test]
     fn pressure_blocks_writes_but_release_is_available_and_strictly_validated() {
         let mut engine = engine();
+        engine.sample = unsafe_sample;
         let write = json!({"op":"create", "commandId":"w", "objectId":"a", "leaseVersion":1,
             "generation":0, "uploadId":"u", "totalBytes":2, "offset":0, "chunkOffset":0});
         assert_eq!(
