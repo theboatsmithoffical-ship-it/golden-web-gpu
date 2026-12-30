@@ -80,15 +80,14 @@ function runnerFloor(t) {
 // own pending receipt against it when checking the offer again on delivery.
 export function objectOffer(db, row, t, now) {
   const live = liveBytes(db, row, now);
-  const offer = Math.min(t.contributableBytes, t.capacityBytes - live);
+  const cap = t.maxRamBytes === undefined ? t.capacityBytes : Math.min(t.capacityBytes, t.maxRamBytes);
+  const offer = Math.min(t.contributableBytes, cap - Math.max(live, t.reservedBytes));
   const held = computeCommitments(db, row.worker_id, runnerFloor(t));
-  // M4 RAM-only providers have no workload field. When provided, enforce the
-  // host limit even before the first compute task starts.
-  if (!held.activeTasks && t.hostHeadroomBytes === undefined) return offer;
-  const hardware = held.activeTasks
-    ? mibBytes(db.prepare('SELECT ram_mb FROM workers WHERE id=?').get(row.worker_id)?.ram_mb)
-    : t.totalBytes;
-  return Math.min(offer, hostBudget(t, live, hardware, held.localBytes));
+  // With no compute charge the engine's sharing offer remains authoritative,
+  // including for RAM-only providers without a compute budget.
+  if (!held.activeTasks) return offer;
+  const worker = db.prepare('SELECT ram_mb FROM workers WHERE id=?').get(row.worker_id);
+  return Math.min(offer, hostBudget(t, live, mibBytes(worker?.ram_mb), held.localBytes));
 }
 
 // A private scheduling snapshot, never a public inventory or job-supplied
