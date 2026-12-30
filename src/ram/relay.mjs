@@ -35,6 +35,19 @@ export function createRamRelay({
   let failure = null;
   let telemetry = null;
   let reportSeq = 0;
+  let runnerActive = false;
+  let pendingBytes = 0;
+  let reserveReceipt;
+
+  // A cancelled compute lease can disappear at the coordinator before the
+  // local sandbox exits. Check both admission orders here, without an await
+  // between a fit check and the corresponding local charge.
+  function fitsRunner(extraBytes) {
+    return accepted && !signal.aborted && runnerBytes > 0 && telemetry.pressure === false &&
+      Math.abs(Date.now() - telemetry.sampledAt) < 25_000 &&
+      Number.isSafeInteger(telemetry.hostHeadroomBytes) &&
+      runnerBytes <= Math.min(maxRamBytes - telemetry.reservedBytes, telemetry.hostHeadroomBytes) - extraBytes;
+  }
 
   function engineExited() {
     if (signal.aborted) return;
@@ -48,6 +61,7 @@ export function createRamRelay({
     signal.throwIfAborted();
     const sample = reply.header.telemetry;
     if (!Number.isSafeInteger(sample?.capacityBytes) || sample.capacityBytes < 0 || sample.capacityBytes > capacityBytes ||
+        !Number.isSafeInteger(sample.reservedBytes) || sample.reservedBytes < 0 || sample.reservedBytes > capacityBytes ||
         !Number.isSafeInteger(sample.sampledAt) || Math.abs(Date.now() - sample.sampledAt) > 25_000) {
       throw new Error('Invalid or stale RAM engine telemetry');
     }
@@ -56,6 +70,7 @@ export function createRamRelay({
     if (reportSeq === Number.MAX_SAFE_INTEGER) throw new Error('RAM report sequence exhausted');
     // The supervisor, not the engine or coordinator, owns both limits.
     telemetry = { ...sample, runnerBytes, maxRamBytes, reportSeq: ++reportSeq };
+    if (command.op === 'reserve') pendingBytes = 0; // Now reflected in reservedBytes, or refused.
     return { header: { ...reply.header, telemetry }, bytes: reply.bytes };
   }
 
@@ -63,6 +78,30 @@ export function createRamRelay({
     const { header, bytes } = await request({ op: 'stats', bootId, commandId: randomUUID() });
     if (!header.ok || bytes.length) throw new Error('RAM engine stats failed');
     return { bootId, telemetry };
+  }
+
+  async function dispatch(command, bytes) {
+    if (only || command.op !== 'reserve') return request(command, bytes);
+    const { commandId, bytes: amount } = command;
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('Invalid RAM reservation size');
+
+    // The coordinator permits only one outstanding command per boot. Recheck
+    // successful redeliveries with the engine's live fences, never charge twice.
+    const key = JSON.stringify(command);
+    if (reserveReceipt?.commandId === commandId) {
+      if (reserveReceipt.key !== key) throw new Error('Conflicting RAM reserve redelivery');
+      if (!reserveReceipt.code) return request(command, bytes);
+    } else if (runnerActive && !fitsRunner(amount)) {
+      reserveReceipt = { commandId, key, code: 'CAPACITY' };
+    } else {
+      pendingBytes = amount;
+      const reply = await request(command, bytes);
+      reserveReceipt = { commandId, key, code: reply.header.code };
+      return reply;
+    }
+    // A refused mutation stays refused even if the runner exits before retry.
+    const { code } = reserveReceipt;
+    return { header: { ...await report(), commandId, ok: false, code, error: code }, bytes: Buffer.alloc(0) };
   }
 
   async function acknowledge(action, header, bytes) {
@@ -85,7 +124,7 @@ export function createRamRelay({
               (bytes.length > 0) !== ['create', 'put', 'patch'].includes(command.op)) {
             throw new Error('Invalid RAM poll command');
           }
-          const reply = await request(command, bytes);
+          const reply = await dispatch(command, bytes);
           const expected = command.op === 'get' && reply.header.ok ? command.length : 0;
           if (reply.bytes.length !== expected) throw new Error('Unexpected RAM engine payload');
           await acknowledge('result', reply.header, reply.bytes);
@@ -134,6 +173,11 @@ export function createRamRelay({
   }
 
   return {
+    tryAcquireRunner() {
+      if (runnerActive || !fitsRunner(pendingBytes)) return null;
+      runnerActive = true;
+      return () => { runnerActive = false; };
+    },
     start() {
       if (signal.aborted) return Promise.reject(new Error('RAM relay is closed'));
       done ??= run();
