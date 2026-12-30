@@ -1,7 +1,9 @@
 // Opt in with node --test tests/ram/*.test.mjs (Rust + OpenSSL required).
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { maxHeaderSize } from 'node:http';
 import { test } from 'node:test';
+import { MAX_FRAME } from '../../src/ram/wire.mjs';
 import { startRamNetwork } from '../fixtures/ram-network.mjs';
 
 const CHUNK = 256 * 1024;
@@ -91,6 +93,67 @@ test('RAM HTTPS: multi-chunk create, cross-boundary patch, replacement and delet
   usage(net, bytes);
   await assert.rejects(client.metadata(object), missing);
   await assert.rejects(client.create({ ...object, generation: 0 }, Buffer.alloc(1)), conflict);
+  assert.deepEqual(await client.release(lease), { released: true });
+  assert.equal(net.allocationStatus(lease.allocationId), 'released');
+  usage(net, 0);
+});
+
+test('RAM HTTPS: a slow reader holds one chunk without tying up the provider', { timeout: 60_000 }, async t => {
+  const net = await network(t);
+  const { client, server, db } = net;
+  const input = Buffer.alloc(600 * 1024, 'slow-reader');
+  const lease = await client.reserve({ bytes: input.length, ttlMs });
+  const object = { ...lease, objectId: randomUUID() };
+  const { generation } = await client.create(object, input);
+  const usageRow = db.prepare('SELECT read_bytes FROM ram_allocations WHERE allocation_id=?');
+  const readBytes = () => usageRow.get(lease.allocationId).read_bytes;
+  assert.equal(readBytes(), 0);
+
+  // A paused loopback peer can still accept an entire frame in kernel buffers.
+  // Defer end()'s uncork on just the first requester TLS socket instead. The
+  // coordinator still writes the real response and the worker can poll again.
+  const blocked = Promise.withResolvers();
+  let requests = 0;
+  function gate(req, res) {
+    if (req.url !== `/api/ram/v1/request/${net.keyId}`) return;
+    if (++requests !== 1) return;
+    const { socket } = res;
+    socket.cork();
+    t.mock.method(socket, 'uncork', () => blocked.resolve(socket));
+  }
+  server.on('request', gate);
+  const read = client.get({ ...object, generation, offset: 0, length: input.length });
+  const socket = await Promise.race([blocked.promise, read.then(() => null)]);
+  assert.ok(socket, 'read completed before the first reply was held');
+  let drained = false;
+  socket.once('drain', () => { drained = true; });
+  try {
+    const queued = socket.writableLength;
+    assert.equal(socket.writableNeedDrain, true);
+    assert.ok(queued > socket.writableHighWaterMark);
+    assert.ok(queued > CHUNK && queued <= MAX_FRAME + maxHeaderSize, 'one frame plus HTTP headers');
+    assert.equal(readBytes(), CHUNK);
+
+    // A second signed operation is a progress barrier, not a timed sleep.
+    assert.deepEqual(await client.metadata(object), {
+      objectId: object.objectId, generation, sizeBytes: input.length, objectSha256: sha256(input),
+    });
+    assert.equal(requests, 2, 'only the first get and metadata, no read-ahead');
+    assert.equal(readBytes(), CHUNK);
+    assert.equal(socket.writableLength, queued);
+    assert.equal(socket.writableNeedDrain, true);
+    usage(net, lease.bytes, input.length);
+    t.diagnostic(`TLS queued ${queued} bytes (high water mark ${socket.writableHighWaterMark}); confirmed ${readBytes()} bytes`);
+  } finally {
+    socket.uncork.mock.restore();
+    socket.uncork();
+  }
+  const result = await read;
+  server.off('request', gate);
+  assert.equal(drained, true);
+  assert.equal(requests, 4, 'three get chunks and metadata');
+  assert.equal(readBytes(), input.length);
+  assert.ok(result.equals(input));
   assert.deepEqual(await client.release(lease), { released: true });
   assert.equal(net.allocationStatus(lease.allocationId), 'released');
   usage(net, 0);
