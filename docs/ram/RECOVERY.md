@@ -1,0 +1,21 @@
+# RAM recovery (M4)
+
+**Keep an authorized external copy.** Only the worker's Rust process owns the volatile bytes. SQLite holds control metadata. Provision the requester's key, principal and allowed `jobIds` in `GW_RAM_REQUESTERS`; a RAM job namespace cannot be recovered from the legacy compute table. Automatic checkpoint recovery and reassignment are future M6 work.
+
+## Incident response — [v1 protocol](PROTOCOL.md)
+
+- **Dropped ACK or timeout:** The 15-second command deadline does not prove failure. Retry the identical frame with the same `requestId`, principal and job, but a fresh timestamp, nonce and signature. The coordinator must replay the recorded outcome; changed content under that ID conflicts. Relay redelivery keeps `commandId`. Use a new `requestId` for each new operation, including each new chunk. A replayed success does not prove the lease is still live.
+- **Disconnect:** Expect temporary loss of service. A shutdown `bye` is best effort; silence does not release capacity. Exclude telemetry older than 25 seconds from placement. Resume only after confirming the same `bootId`, live `allocationId`, current `leaseVersion` and object `generation`. Never count uncertain capacity as free or let old and replacement writers both serve the job.
+- **Engine exit or new boot:** Contents are lost. Fence the old boot and reject late results. **Treat coordinator restart as loss too**, even if worker memory survives. Stop using old handles, let unreachable leases expire, then reserve afresh. The requester must repopulate from the authorized source and verify a generation-pinned readback against its SHA-256 before resuming.
+
+## What the local stores enforce
+
+- **Lease:** Wire TTL is 1–300 seconds. Version starts at 1; renew before expiry to extend and increment it, within the original local lifetime limit. Every timed lease call checks expiry first. Release or expiry drops the whole store and returns the reservation once. Only the same principal, job and final version can repeat a successful release. Expired leases return `STALE`; retired IDs are held for 300 seconds, then may return `NOT_FOUND`. Live plus retired entries are capped at `maxAllocations + 4096`.
+- **Upload:** Start `create` at generation 0. Use one `uploadId` per write and follow `nextOffset`. Only completion publishes and increments generation. After 30 seconds without an accepted chunk, upload cleanup discards staging, preserving any previous publication. Check metadata and restart at offset zero with a fresh upload ID. Deleted object IDs stay retired for the allocation. Limits: 4,096 object slots including pending and deleted IDs, 64 MiB per object, 256 KiB per chunk; quota includes committed and staged bytes together.
+- **Clock:** The stores take caller-supplied Unix milliseconds. Drive both expiry routines even while disconnected; idle cleanup needs a local sweep. Use nondecreasing time anchored to a monotonic clock. Clock jumps or suspension can affect deadlines; synchronize hosts (signed request skew ±60 seconds) and renew early.
+
+## Validate
+
+Windows standalone `rustc --edition 2021 --test` results: `ram/src/leases.rs` (`9119da6`) 8/8; `ram/src/objects.rs` (`6fc2616`) 12/12. These cover local behavior only.
+
+Deployment drill: drop a final-chunk ACK and retry; check for one generation increment. Disconnect mid-upload, then check `stagedBytes` falls after idle cleanup and `reservedBytes` falls once at lease expiry. Restart the engine and coordinator separately; verify old handles fail and restored bytes match the source hash.
