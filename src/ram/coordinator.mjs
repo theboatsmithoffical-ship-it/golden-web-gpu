@@ -40,7 +40,7 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
     throw new Error('GW_RAM_ENABLED requires HTTPS with GW_TLS_CERT and GW_TLS_KEY or GW_TLS_SELF_SIGNED');
   }
   const auth = createRamAuthorization({ db, env });
-  const store = createRamStore(db);
+  const store = createRamStore(db, { maxRequesterBytes: env.GW_RAM_MAX_REQUESTER_BYTES });
   const reading = new Set();
   const responses = new Set();
   const polls = new Map();
