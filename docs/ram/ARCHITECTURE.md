@@ -1,10 +1,10 @@
-# RAM v1 service architecture (through M4)
+# RAM v1 service architecture
 
 A requester leases a byte budget on one consenting worker and explicitly copies,
 reads and changes volatile objects by ID. This service does **not** extend an OS
 heap, provide swap, expose pointers or share GPU memory. Use reconstructible data:
-loss of the engine destroys its objects. Compute scheduling, pricing and 85/15
-settlement remain separate.
+loss of the engine destroys its objects. Sharing affects compute admission on
+mixed hosts but leaves compute pricing and 85/15 settlement unchanged.
 
 ```text
 A: requester (client.mjs) ── signed HTTPS POST ──► coordinator ◄── signed HTTPS POST ── B: worker (relay.mjs)
@@ -57,7 +57,8 @@ allows one pending IPC request and stops the child on timeout (5 s) or bad frami
 
 | Quantity | Meaning |
 | --- | --- |
-| Owner cap | `--ram-mb 64` sets a 64 MiB ceiling. `contributableBytes` is remaining safe headroom **after** reservations. Host headroom defaults to 512 MiB; pressure stops new reservations and writes. |
+| Owner cap | `--ram-mb 64` sets a 64 MiB ceiling. The minimum free-memory reserve defaults to 512 MiB. Pressure blocks new reservations, renewals and writes. |
+| M5 mixed admission | `hostHeadroomBytes` covers additional local work and RAM promises together. `contributableBytes` is the offer for new leases **after** reported reservations. Never add the two. Remote objects cannot satisfy local RAM or GPU VRAM requirements. |
 | `reservedBytes` | Sum of live logical lease budgets in `ram/src/leases.rs`. Reserving does not allocate or pin that many physical bytes. A full lease table blocks new reservations even with spare bytes and no pressure. |
 | `usedBytes` and `stagedBytes` | Committed objects and unfinished uploads in `ram/src/objects.rs`. Per lease, committed + staged + incoming chunk must fit its budget, even on the publishing chunk. |
 | RSS | Actual resident memory of each process. Measure separately: allocator and metadata overhead, protocol buffers and client copies are outside the logical byte counters. |
@@ -111,8 +112,11 @@ For CLI use, [TESTING.md](TESTING.md) covers key provisioning, `npm start` with
 `--ram-only --ram --ram-mb 64 --ram-bin`, and `node scripts/ram-demo.mjs` over
 verified HTTPS. The [protocol](PROTOCOL.md) specifies fields, errors and retries.
 
-## Proposed after M4
+## Compute integration and evidence
 
-The [roadmap](PLAN.md) places shared compute/RAM admission in M5, checkpoint
-recovery in M6, sustained hardening and benchmarking in M7, and possible AI
-integration in M8. Applications today must manage leases and object I/O explicitly.
+M6 [checkpoints](CHECKPOINTS.md) use a dedicated lease on a separate provider
+for explicitly bound `sha256_iter` work. Other object I/O remains explicit.
+
+See [operations](OPERATIONS.md) for M7 benchmark and stress tooling and
+[results](RESULTS.md) for measurements and unverified cases. AI integration
+(M8) remains outside the [approved scope](PLAN.md).
