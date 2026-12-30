@@ -54,26 +54,26 @@ function liveBytes(db, row, now) {
     .get(row.worker_id, row.boot_id, now).n;
 }
 
+// Never infer a runner limit or owner cap from legacy engine counters. Zero
+// means no mixed admission, even if a RAM-only worker is still marked online.
+function mixedRunnerBytes(t) {
+  if (t.pressure || !positive(t.runnerBytes) || !positive(t.maxRamBytes) ||
+      !positive(t.hostHeadroomBytes) || t.hostHeadroomBytes > t.availableBytes ||
+      t.availableBytes > t.totalBytes) return 0;
+  return Math.max(64 * MIB, t.runnerBytes); // Match the sandbox minimum.
+}
+
 // The engine has already taken out its OS/owner floor, pressure margin, IPC
 // overhead and unbacked promises. Used and staged bytes already reduce physical
 // availability. Charge only the part of the coordinator's promises not visible
 // in that sample, including a reserve that has not yet reached the provider.
 function hostBudget(t, promises, hardwareBytes, committed) {
-  if (t.pressure || !positive(t.hostHeadroomBytes) || t.hostHeadroomBytes > t.availableBytes ||
-      t.availableBytes > t.totalBytes || !Number.isSafeInteger(promises) || promises < 0 ||
-      !positive(hardwareBytes) || (t.maxRamBytes !== undefined && !positive(t.maxRamBytes))) return 0;
+  if (!Number.isSafeInteger(promises) || promises < 0 || !positive(hardwareBytes)) return 0;
   const reserved = Math.max(promises, t.reservedBytes);
   const unbacked = reserved - t.usedBytes - t.stagedBytes;
   const available = Math.min(t.hostHeadroomBytes - (reserved - t.reservedBytes),
-    t.availableBytes - unbacked, Math.min(hardwareBytes, t.maxRamBytes ?? t.totalBytes) - reserved);
+    t.availableBytes - unbacked, Math.min(hardwareBytes, t.maxRamBytes) - reserved);
   return Math.max(0, available - committed);
-}
-
-// On a mixed host even a task with no declared minimum must leave room for
-// the sandbox to grow to its configured limit (worker default: 512 MiB).
-function runnerFloor(t) {
-  if (t.runnerBytes === undefined) return 512 * MIB;
-  return positive(t.runnerBytes) ? Math.max(64 * MIB, t.runnerBytes) : MAX;
 }
 
 // One exclusive command owns the provider during dispatch. Do not count its
@@ -82,10 +82,12 @@ export function objectOffer(db, row, t, now) {
   const live = liveBytes(db, row, now);
   const cap = t.maxRamBytes === undefined ? t.capacityBytes : Math.min(t.capacityBytes, t.maxRamBytes);
   const offer = Math.min(t.contributableBytes, cap - Math.max(live, t.reservedBytes));
-  const held = computeCommitments(db, row.worker_id, runnerFloor(t));
+  const runnerBytes = mixedRunnerBytes(t);
+  const held = computeCommitments(db, row.worker_id, runnerBytes);
   // With no compute charge the engine's sharing offer remains authoritative,
   // including for RAM-only providers without a compute budget.
   if (!held.activeTasks) return offer;
+  if (!runnerBytes) return 0;
   const worker = db.prepare('SELECT ram_mb FROM workers WHERE id=?').get(row.worker_id);
   return Math.min(offer, hostBudget(t, live, mibBytes(worker?.ram_mb), held.localBytes));
 }
@@ -103,9 +105,9 @@ export function workerProfile(db, worker, cfg, now = Date.now()) {
     // Never downgrade a stale or retired mixed boot to a compute-only worker.
     if (!row.active || !validId(row.boot_id) || row.last_seen > now || row.fresh_until <= now) return null;
     try { t = validateTelemetry(JSON.parse(row.telemetry)); } catch { return null; }
-    if (t.pressure || !positive(t.hostHeadroomBytes)) return null;
   }
-  const runnerBytes = t ? runnerFloor(t) : 0;
+  const runnerBytes = t ? mixedRunnerBytes(t) : 0;
+  if (t && !runnerBytes) return null;
   const held = computeCommitments(db, worker.id, runnerBytes);
   const hardware = mibBytes(worker.ram_mb);
   let localBytes = hardware - held.localBytes;
