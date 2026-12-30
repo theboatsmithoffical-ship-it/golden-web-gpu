@@ -517,31 +517,42 @@ impl ObjectStore {
 mod tests {
     use super::*;
 
-    fn create<'a>(object_id: &'a str, upload_id: &'a str, total_bytes: u64) -> Write<'a> {
+    fn create<'a>(object_id: &'a str, upload_id: &'a str, data: &[u8]) -> Write<'a> {
+        let hash = Some(Sha256::digest(data));
         Write {
             op: "create",
             object_id,
             upload_id,
-            total_bytes,
+            total_bytes: data.len() as u64,
             generation: 0,
             offset: 0,
             chunk_offset: 0,
+            chunk_sha256: hash,
+            upload_sha256: hash,
         }
     }
 
-    fn put(total_bytes: u64) -> Write<'static> {
+    fn put(data: &[u8]) -> Write<'static> {
         Write {
             op: "put",
             generation: 1,
-            ..create("a", "replace", total_bytes)
+            ..create("a", "replace", data)
         }
     }
 
-    fn patch(offset: u64, total_bytes: u64) -> Write<'static> {
+    fn patch(offset: u64, data: &[u8]) -> Write<'static> {
         Write {
             op: "patch",
             offset,
-            ..put(total_bytes)
+            ..put(data)
+        }
+    }
+
+    fn part<'a>(req: Write<'a>, chunk_offset: u64, data: &[u8]) -> Write<'a> {
+        Write {
+            chunk_offset,
+            chunk_sha256: Some(Sha256::digest(data)),
+            ..req
         }
     }
 
@@ -567,7 +578,7 @@ mod tests {
         let mut store = ObjectStore::default();
         let size = data.len() as u64;
         assert_eq!(
-            store.write(create("a", "init", size), data, size, 0),
+            store.write(create("a", "init", data), data, size, 0),
             published(1, size)
         );
         store
@@ -576,18 +587,18 @@ mod tests {
     #[test]
     fn interleaved_creates_publish_independently() {
         let mut s = ObjectStore::default();
-        let a = create("a", "one", 3);
-        let b = create("b", "two", 2);
-        assert_eq!(s.write(a, b"ab", 5, 0), pending(2));
-        assert_eq!(s.write(b, b"x", 5, 1), pending(1));
+        let a = create("a", "one", b"abc");
+        let b = create("b", "two", b"xy");
+        assert_eq!(s.write(part(a, 0, b"ab"), b"ab", 5, 0), pending(2));
+        assert_eq!(s.write(part(b, 0, b"x"), b"x", 5, 1), pending(1));
         assert_eq!((s.used(), s.staged()), (0, 3));
         assert_eq!(s.metadata("a"), Err("NOT_FOUND"));
         assert_eq!(s.read("b", 1, 0, 1), Err("NOT_FOUND"));
-        assert_eq!(s.write(at(b, 1), b"y", 5, 2), published(1, 2));
+        assert_eq!(s.write(part(b, 1, b"y"), b"y", 5, 2), published(1, 2));
         assert_eq!((s.used(), s.staged()), (2, 2));
         assert_eq!(s.read("b", 1, 0, 2).unwrap(), b"xy");
         assert_eq!(s.metadata("a"), Err("NOT_FOUND"));
-        assert_eq!(s.write(at(a, 2), b"c", 5, 3), published(1, 3));
+        assert_eq!(s.write(part(a, 2, b"c"), b"c", 5, 3), published(1, 3));
         assert_eq!(s.read("a", 1, 0, 3).unwrap(), b"abc");
         assert_eq!((s.used(), s.staged()), (5, 0));
     }
@@ -595,17 +606,18 @@ mod tests {
     #[test]
     fn put_retains_the_old_version_until_publication() {
         let mut s = seeded(b"old!");
-        let req = put(3);
-        assert_eq!(s.write(req, b"n", 7, 1), pending(1));
+        let req = put(b"new");
+        assert_eq!(s.write(part(req, 0, b"n"), b"n", 7, 1), pending(1));
         assert_eq!(s.metadata("a"), Ok((1, 4)));
         assert_eq!(s.read("a", 1, 0, 4).unwrap(), b"old!");
         assert_eq!(s.delete("a", 1), Err("CONFLICT"));
-        assert_eq!(s.write(at(req, 1), b"ew", 7, 2), published(2, 3));
+        assert_eq!(s.write(part(req, 1, b"ew"), b"ew", 7, 2), published(2, 3));
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(b"new")));
         assert_eq!(s.metadata("a"), Ok((2, 3)));
         assert_eq!(s.read("a", 2, 0, 3).unwrap(), b"new");
         assert_eq!(s.read("a", 1, 0, 1), Err("STALE"));
-        assert_eq!(s.write(req, b"old", 7, 3), Err("STALE"));
-        assert_eq!(s.write(patch(0, 1), b"!", 7, 3), Err("STALE"));
+        assert_eq!(s.write(put(b"old"), b"old", 7, 3), Err("STALE"));
+        assert_eq!(s.write(patch(0, b"!"), b"!", 7, 3), Err("STALE"));
         assert_eq!(s.delete("a", 1), Err("STALE"));
         assert_eq!((s.used(), s.staged()), (3, 0));
     }
@@ -613,8 +625,8 @@ mod tests {
     #[test]
     fn only_the_bound_upload_at_the_next_offset_can_continue() {
         let mut s = seeded(b"abcd");
-        let req = patch(0, 3);
-        let next = at(req, 1);
+        let req = part(patch(0, b"xyz"), 0, b"x");
+        let next = part(req, 1, b"yz");
         assert_eq!(s.write(next, b"x", 7, 1), Err("CONFLICT"));
         assert_eq!(s.write(req, b"x", 7, 2), pending(1));
         for bad in [
@@ -642,7 +654,7 @@ mod tests {
                 ..next
             },
             Write { op: "put", ..next },
-            create("b", req.upload_id, 1),
+            create("b", req.upload_id, b"!"),
         ] {
             assert_eq!(s.write(bad, b"!", 7, 3), Err("CONFLICT"), "{bad:?}");
         }
@@ -653,32 +665,126 @@ mod tests {
     }
 
     #[test]
+    fn bad_chunks_and_changed_upload_claims_cannot_publish_or_pin_a_create() {
+        let mut s = ObjectStore::default();
+        let req = create("a", "init", b"abc");
+        let first = part(req, 0, b"a");
+        let last = part(req, 1, b"bc");
+        assert_eq!(s.write(first, b"z", 3, 0), Err("INVALID"));
+        assert_eq!((s.used(), s.staged()), (0, 0));
+        for bad in [
+            part(req, 1, b"zz"),
+            Write {
+                upload_sha256: Some(Sha256::digest(b"abd")),
+                ..last
+            },
+            Write {
+                upload_sha256: None,
+                ..last
+            },
+            Write {
+                chunk_sha256: None,
+                ..last
+            },
+        ] {
+            assert_eq!(s.write(first, b"a", 3, 1), pending(1));
+            assert_eq!(s.write(bad, b"bc", 3, 2), Err("INVALID"));
+            assert_eq!(s.metadata("a"), Err("NOT_FOUND"));
+            assert_eq!((s.used(), s.staged()), (0, 0));
+        }
+        assert_eq!(s.write(req, b"abc", 3, 3), published(1, 3));
+    }
+
+    #[test]
+    fn bad_assembled_patch_preserves_bytes_generation_and_unrelated_staging() {
+        let mut s = seeded(b"abcd");
+        let other = create("b", "other", b"xy");
+        assert_eq!(s.write(part(other, 0, b"x"), b"x", 8, 0), pending(1));
+        let req = patch(1, b"XY");
+        assert_eq!(s.write(part(req, 0, b"X"), b"X", 8, 1), pending(1));
+        // Both frames are individually valid, but XZ is not the declared upload XY.
+        assert_eq!(s.write(part(req, 1, b"Z"), b"Z", 8, 2), Err("INVALID"));
+        assert_eq!((s.used(), s.staged()), (4, 1));
+        assert_eq!(s.metadata("a"), Ok((1, 4)));
+        assert_eq!(s.read("a", 1, 0, 4).unwrap(), b"abcd");
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(b"abcd")));
+        assert_eq!(s.write(req, b"XY", 8, 3), published(2, 4));
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(b"aXYd")));
+        assert_eq!(s.write(part(other, 1, b"y"), b"y", 8, 4), published(1, 2));
+    }
+
+    #[test]
+    fn damaged_staging_is_rechecked_before_put_publication() {
+        let mut s = seeded(b"old");
+        let req = put(b"new");
+        assert_eq!(s.write(part(req, 0, b"n"), b"n", 6, 0), pending(1));
+        let id = Id::parse(req.upload_id).unwrap();
+        s.uploads.get_mut(&id).unwrap().data.pages[0][0] ^= 1;
+        assert_eq!(s.write(part(req, 1, b"ew"), b"ew", 6, 1), Err("INVALID"));
+        assert_eq!(s.read("a", 1, 0, 3).unwrap(), b"old");
+        assert_eq!((s.used(), s.staged()), (3, 0));
+        assert_eq!(s.write(req, b"new", 6, 2), published(2, 3));
+    }
+
+    #[test]
+    fn partial_reads_check_only_touched_pages_but_patches_check_the_entire_base() {
+        let mut s = ObjectStore::default();
+        let bytes = vec![7; MAX_CHUNK + 2];
+        let (first, last) = bytes.split_at(MAX_CHUNK);
+        let req = create("a", "init", &bytes);
+        let n = MAX_CHUNK as u64;
+        s.write(part(req, 0, first), first, n + 4, 0).unwrap();
+        s.write(part(req, n, last), last, n + 4, 1).unwrap();
+        let edit = patch(0, b"ok");
+        assert_eq!(s.write(part(edit, 0, b"o"), b"o", n + 4, 2), pending(1));
+        let slot = s.slots.get_mut(&Id::parse("a").unwrap()).unwrap();
+        slot.current.as_mut().unwrap().data.pages[1][1] ^= 1;
+        // A byte outside the requested range on the same page is damaged.
+        assert_eq!(s.read("a", 1, n, 1), Err("INVALID"));
+        assert_eq!(s.read("a", 1, n - 1, 2), Err("INVALID"));
+        assert_eq!(s.write(part(edit, 1, b"k"), b"k", n + 4, 3), Err("INVALID"));
+        assert_eq!(s.staged(), 0);
+        assert_eq!(s.read("a", 1, 0, 2).unwrap(), [7, 7]);
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(&bytes)));
+    }
+
+    #[test]
     fn staged_and_final_patch_chunks_cross_different_page_boundaries() {
         let mut s = ObjectStore::default();
         let n = MAX_CHUNK as u64;
         let size = 2 * n + 4;
         let quota = size + n + 4;
-        let req = create("a", "init", size);
-        assert_eq!(s.write(req, b"a", quota, 0), pending(1));
+        let b = vec![b'b'; MAX_CHUNK];
+        let c = vec![b'c'; MAX_CHUNK];
+        let mut expected = [b"a".as_slice(), &b, &c, b"ddd"].concat();
+        let req = create("a", "init", &expected);
+        assert_eq!(s.write(part(req, 0, b"a"), b"a", quota, 0), pending(1));
+        assert_eq!(s.write(part(req, 1, &b), &b, quota, 1), pending(n + 1));
         assert_eq!(
-            s.write(at(req, 1), &vec![b'b'; MAX_CHUNK], quota, 1),
-            pending(n + 1)
-        );
-        assert_eq!(
-            s.write(at(req, n + 1), &vec![b'c'; MAX_CHUNK], quota, 2),
+            s.write(part(req, n + 1, &c), &c, quota, 2),
             pending(2 * n + 1)
         );
         assert_eq!(
-            s.write(at(req, 2 * n + 1), b"ddd", quota, 3),
+            s.write(part(req, 2 * n + 1, b"ddd"), b"ddd", quota, 3),
             published(1, size)
         );
 
-        let edit = patch(n - 2, n + 4);
         let prefix = vec![b'x'; MAX_CHUNK];
-        assert_eq!(s.write(edit, &prefix, quota, 4), pending(n));
+        let replacement = [prefix.as_slice(), b"YZ12"].concat();
+        let edit = patch(n - 2, &replacement);
+        assert_eq!(
+            s.write(part(edit, 0, &prefix), &prefix, quota, 4),
+            pending(n)
+        );
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(&expected)));
         assert_eq!(s.read("a", 1, n - 2, 4).unwrap(), b"bbbc");
         assert_eq!(s.read("a", 1, 2 * n - 2, 6).unwrap(), b"cccddd");
-        assert_eq!(s.write(at(edit, n), b"YZ12", quota, 5), published(2, size));
+        assert_eq!(
+            s.write(part(edit, n, b"YZ12"), b"YZ12", quota, 5),
+            published(2, size)
+        );
+        expected[MAX_CHUNK - 2..2 * MAX_CHUNK + 2].copy_from_slice(&replacement);
+        assert_eq!(s.object_sha256("a"), Ok(Sha256::digest(&expected)));
         assert_eq!(s.read("a", 2, n - 3, 1).unwrap(), b"b");
         assert_eq!(s.read("a", 2, n - 2, n).unwrap(), prefix);
         assert_eq!(s.read("a", 2, 2 * n - 2, 6).unwrap(), b"YZ12dd");
@@ -691,37 +797,52 @@ mod tests {
         let size = 8 * MIB;
         let quota = 12 * MIB;
         let mut s = ObjectStore::default();
-        let original = create("a", "init", size);
         let page = vec![b'a'; MAX_CHUNK];
+        let mut hash = Sha256::new();
+        for _ in (0..size).step_by(MAX_CHUNK) {
+            hash.update(&page);
+        }
+        let original = Write {
+            total_bytes: size,
+            upload_sha256: Some(hash.finalize()),
+            ..create("a", "init", &page)
+        };
         for offset in (0..size).step_by(MAX_CHUNK) {
             s.write(at(original, offset), &page, quota, 0).unwrap();
         }
 
-        for req in [put(size), patch(0, size)] {
+        for req in [put(b"x"), patch(0, b"x")] {
+            let req = Write {
+                total_bytes: size,
+                ..req
+            };
             assert_eq!(s.write(req, b"x", quota, 1), Err("CAPACITY"));
             assert_eq!((s.used(), s.staged()), (size, 0));
             assert_eq!(s.metadata("a"), Ok((1, size)));
             assert_eq!(s.read("a", 1, 0, 1).unwrap(), b"a");
         }
-        assert_eq!(s.write(put(2), b"ok", quota, 2), published(2, 2));
+        assert_eq!(s.write(put(b"ok"), b"ok", quota, 2), published(2, 2));
     }
 
     #[test]
     fn concurrent_uploads_count_once_when_streaming_at_the_quota_boundary() {
         let mut s = seeded(b"old!");
-        let b = create("b", "other", 3);
-        assert_eq!(s.write(b, b"ab", 9, 0), pending(2));
-        assert_eq!(s.write(put(4), b"n", 9, 1), Err("CAPACITY"));
+        let b = create("b", "other", b"abc");
+        assert_eq!(s.write(part(b, 0, b"ab"), b"ab", 9, 0), pending(2));
+        assert_eq!(
+            s.write(part(put(b"new!"), 0, b"n"), b"n", 9, 1),
+            Err("CAPACITY")
+        );
         assert_eq!((s.used(), s.staged()), (4, 2));
         assert_eq!(s.read("a", 1, 0, 4).unwrap(), b"old!");
 
         // Four retained bytes + two staged for b + three for a exactly fit.
-        let req = put(3);
-        assert_eq!(s.write(req, b"n", 9, 2), pending(1));
-        assert_eq!(s.write(at(req, 1), b"e", 9, 3), pending(2));
-        assert_eq!(s.write(at(req, 2), b"w", 9, 4), published(2, 3));
+        let req = put(b"new");
+        assert_eq!(s.write(part(req, 0, b"n"), b"n", 9, 2), pending(1));
+        assert_eq!(s.write(part(req, 1, b"e"), b"e", 9, 3), pending(2));
+        assert_eq!(s.write(part(req, 2, b"w"), b"w", 9, 4), published(2, 3));
         assert_eq!((s.used(), s.staged()), (3, 2));
-        assert_eq!(s.write(at(b, 2), b"c", 9, 5), published(1, 3));
+        assert_eq!(s.write(part(b, 2, b"c"), b"c", 9, 5), published(1, 3));
         assert_eq!(s.read("a", 2, 0, 3).unwrap(), b"new");
         assert_eq!(s.read("b", 1, 0, 3).unwrap(), b"abc");
         assert_eq!((s.used(), s.staged()), (6, 0));
@@ -730,18 +851,18 @@ mod tests {
     #[test]
     fn tiny_lease_bounds_tombstones_and_rejected_creates_consume_no_slots() {
         let mut s = ObjectStore::default();
-        let c = create("c", "upload", 3);
+        let c = part(create("c", "upload", b"xyz"), 0, b"x");
         assert_eq!(s.write(c, b"x", 2, 0), Err("CAPACITY"));
         assert_eq!(s.staged(), 0);
         for id in ["a", "b"] {
-            let req = create(id, "upload", 1);
+            let req = create(id, "upload", b"x");
             assert_eq!(s.write(req, b"x", 2, 1), published(1, 1));
             s.delete(id, 1).unwrap();
             assert_eq!(s.write(req, b"x", 2, 2), Err("CONFLICT"));
         }
         assert_eq!((s.used(), s.staged()), (0, 0));
         assert_eq!(
-            s.write(create("c", "upload", 1), b"x", 2, 3),
+            s.write(create("c", "upload", b"x"), b"x", 2, 3),
             Err("CAPACITY")
         );
     }
@@ -749,13 +870,19 @@ mod tests {
     #[test]
     fn quota_counts_committed_staged_and_publishing_bytes_before_mutation() {
         let mut s = seeded(b"keep");
-        let extra = create("b", "extra", 1);
+        let extra = create("b", "extra", b"x");
         assert_eq!(s.write(extra, b"x", 4, 1), Err("CAPACITY"));
         assert_eq!(s.write(extra, b"x", 8, 2), published(1, 1));
-        assert_eq!(s.write(put(4), b"tes", 8, 3), pending(3));
-        let last = at(put(4), 3);
+        assert_eq!(
+            s.write(part(put(b"test"), 0, b"tes"), b"tes", 8, 3),
+            pending(3)
+        );
+        let last = part(put(b"test"), 3, b"t");
         assert_eq!(s.write(last, b"t", 8, 4), Err("CAPACITY"));
-        assert_eq!(s.write(create("c", "init", 2), b"c", 8, 5), Err("CAPACITY"));
+        assert_eq!(
+            s.write(part(create("c", "init", b"cd"), 0, b"c"), b"c", 8, 5),
+            Err("CAPACITY")
+        );
         assert_eq!((s.used(), s.staged()), (5, 3));
         assert_eq!(s.read("a", 1, 0, 4).unwrap(), b"keep");
         s.delete("b", 1).unwrap();
@@ -763,7 +890,7 @@ mod tests {
         assert_eq!((s.used(), s.staged()), (4, 0));
         let edit = Write {
             generation: 2,
-            ..patch(2, 2)
+            ..patch(2, b"am")
         };
         assert_eq!(s.write(edit, b"am", 5, 7), Err("CAPACITY"));
         assert_eq!(s.read("a", 2, 0, 4).unwrap(), b"test");
@@ -774,27 +901,37 @@ mod tests {
     #[test]
     fn expiry_releases_only_idle_uploads_and_preserves_committed_bytes() {
         let mut s = seeded(b"old");
-        let b = create("b", "new", 3);
-        assert_eq!(s.write(put(2), b"x", 6, 10), pending(1));
-        assert_eq!(s.write(b, b"a", 6, 10), pending(1));
+        let b = create("b", "new", b"abc");
+        let replace = put(b"xy");
+        assert_eq!(s.write(part(replace, 0, b"x"), b"x", 6, 10), pending(1));
+        assert_eq!(s.write(part(b, 0, b"a"), b"a", 6, 10), pending(1));
         s.expire(0);
-        assert_eq!(s.write(at(b, 1), b"b", 6, 30_009), pending(2));
-        assert_eq!(s.write(at(put(2), 1), b"y", 6, 30_009), Err("CAPACITY"));
+        assert_eq!(s.write(part(b, 1, b"b"), b"b", 6, 30_009), pending(2));
+        assert_eq!(
+            s.write(part(replace, 1, b"y"), b"y", 6, 30_009),
+            Err("CAPACITY")
+        );
         s.expire(30_010);
         assert_eq!((s.used(), s.staged()), (3, 2));
         assert_eq!(s.read("a", 1, 0, 3).unwrap(), b"old");
-        assert_eq!(s.write(at(put(2), 1), b"y", 6, 30_011), Err("CONFLICT"));
+        assert_eq!(
+            s.write(part(replace, 1, b"y"), b"y", 6, 30_011),
+            Err("CONFLICT")
+        );
         s.delete("a", 1).unwrap();
         s.expire(60_008);
         assert_eq!(s.staged(), 2);
-        assert_eq!(s.write(b, b"new", 3, 60_009), published(1, 3));
+        assert_eq!(
+            s.write(create("b", "new", b"new"), b"new", 3, 60_009),
+            published(1, 3)
+        );
         assert_eq!(s.staged(), 0);
     }
 
     #[test]
     fn deleted_ids_are_unavailable_for_the_lifetime_of_the_allocation() {
         let mut s = ObjectStore::default();
-        let req = create("a", "init", 1);
+        let req = create("a", "init", b"a");
         assert_eq!(
             s.write(
                 Write {
@@ -808,14 +945,15 @@ mod tests {
             Err("STALE")
         );
         assert_eq!(s.write(req, b"a", 2, 0), published(1, 1));
+        let req = create("a", "init", b"b");
         assert_eq!(s.write(req, b"b", 2, 0), Err("CONFLICT"));
         s.delete("a", 1).unwrap();
         assert_eq!(s.used(), 0);
         assert_eq!(s.metadata("a"), Err("NOT_FOUND"));
         assert_eq!(s.read("a", 1, 0, 1), Err("NOT_FOUND"));
         assert_eq!(s.delete("a", 1), Err("NOT_FOUND"));
-        assert_eq!(s.write(put(1), b"b", 1, 0), Err("NOT_FOUND"));
-        assert_eq!(s.write(patch(0, 1), b"b", 1, 0), Err("NOT_FOUND"));
+        assert_eq!(s.write(put(b"b"), b"b", 1, 0), Err("NOT_FOUND"));
+        assert_eq!(s.write(patch(0, b"b"), b"b", 1, 0), Err("NOT_FOUND"));
         s.expire(u64::MAX);
         assert_eq!(s.write(req, b"b", 1, u64::MAX), Err("CONFLICT"));
         drop(s);
@@ -830,13 +968,14 @@ mod tests {
         let mut s = seeded(b"a");
         for i in 0..MAX_IDS - 2 {
             let id = i.to_string();
-            s.write(create(&id, "init", 1), b"x", quota, 0).unwrap();
+            s.write(create(&id, "init", b"x"), b"x", quota, 0).unwrap();
             s.delete(&id, 1).unwrap();
         }
-        assert_eq!(s.write(create("b", "two", 2), b"b", quota, 0), pending(1));
-        let c = create("c", "three", 1);
+        let b = create("b", "two", b"bb");
+        assert_eq!(s.write(part(b, 0, b"b"), b"b", quota, 0), pending(1));
+        let c = create("c", "three", b"c");
         assert_eq!(s.write(c, b"c", quota, 0), Err("CAPACITY"));
-        assert_eq!(s.write(put(1), b"y", quota, 0), published(2, 1));
+        assert_eq!(s.write(put(b"y"), b"y", quota, 0), published(2, 1));
         s.expire(IDLE_MS);
         assert_eq!(s.write(c, b"c", quota, IDLE_MS), published(1, 1));
     }
@@ -848,11 +987,11 @@ mod tests {
             assert_eq!(s.metadata(bad), Err("INVALID"));
             assert_eq!(s.read(bad, 1, 0, 1), Err("INVALID"));
             assert_eq!(s.delete(bad, 1), Err("INVALID"));
-            assert_eq!(s.write(create(bad, "u", 1), b"x", 2, 0), Err("INVALID"));
-            assert_eq!(s.write(create("a", bad, 1), b"x", 2, 0), Err("INVALID"));
+            assert_eq!(s.write(create(bad, "u", b"x"), b"x", 2, 0), Err("INVALID"));
+            assert_eq!(s.write(create("a", bad, b"x"), b"x", 2, 0), Err("INVALID"));
         }
         let id = "Aa0_-Z9_".repeat(8);
-        let req = create(&id, &id, 1);
+        let req = create(&id, &id, b"x");
         for bad in [
             Write {
                 op: "append",
@@ -861,7 +1000,7 @@ mod tests {
             Write { offset: 1, ..req },
             Write {
                 offset: 1,
-                ..put(1)
+                ..put(b"x")
             },
         ] {
             assert_eq!(s.write(bad, b"x", 2, 0), Err("INVALID"));
@@ -874,20 +1013,24 @@ mod tests {
     fn sizes_and_ranges_are_checked_before_any_staging() {
         let mut s = seeded(b"ab");
         let too_big = MAX_CHUNK as u64 + 1;
-        assert_eq!(s.write(put(1), b"", u64::MAX, 0), Err("INVALID"));
+        let declared = |total_bytes| Write {
+            total_bytes,
+            ..put(b"x")
+        };
+        assert_eq!(s.write(put(b"x"), b"", u64::MAX, 0), Err("INVALID"));
         assert_eq!(
-            s.write(put(too_big), &vec![0; MAX_CHUNK + 1], u64::MAX, 0),
+            s.write(declared(too_big), &vec![0; MAX_CHUNK + 1], u64::MAX, 0),
             Err("TOO_LARGE")
         );
-        assert_eq!(s.write(put(0), b"x", u64::MAX, 0), Err("INVALID"));
+        assert_eq!(s.write(declared(0), b"x", u64::MAX, 0), Err("INVALID"));
         for size in [MAX_OBJECT + 1, u64::MAX] {
-            assert_eq!(s.write(put(size), b"x", u64::MAX, 0), Err("TOO_LARGE"));
+            assert_eq!(s.write(declared(size), b"x", u64::MAX, 0), Err("TOO_LARGE"));
         }
         for bad in [
-            at(put(2), 2),
-            at(put(2), u64::MAX),
-            patch(1, 2),
-            patch(u64::MAX, 2),
+            at(declared(2), 2),
+            at(declared(2), u64::MAX),
+            patch(1, b"xy"),
+            patch(u64::MAX, b"xy"),
         ] {
             assert_eq!(s.write(bad, b"x", u64::MAX, 0), Err("INVALID"));
         }
@@ -902,7 +1045,10 @@ mod tests {
     #[test]
     fn tiny_chunks_do_not_allocate_the_declared_object_or_one_page_per_chunk() {
         let mut s = ObjectStore::default();
-        let req = create("a", "init", MAX_OBJECT);
+        let req = Write {
+            total_bytes: MAX_OBJECT,
+            ..create("a", "init", b"x")
+        };
         for i in 0..1024 {
             assert_eq!(s.write(at(req, i), b"x", MAX_OBJECT, i), pending(i + 1));
         }
@@ -919,7 +1065,7 @@ mod tests {
         slot.current.as_mut().unwrap().generation = u64::MAX;
         let req = Write {
             generation: u64::MAX,
-            ..put(2)
+            ..part(put(b"xy"), 0, b"x")
         };
         assert_eq!(s.write(req, b"x", 3, 0), Err("CAPACITY"));
         assert_eq!(s.read("a", u64::MAX, 0, 1).unwrap(), b"a");
