@@ -490,17 +490,20 @@ mod tests {
 
     // Inject a fixed pool so pressure transitions never depend on real host load.
     fn healthy(_: &Policy, reserved: u64, used: u64, staged: u64) -> Telemetry {
+        let backed = used + staged;
+        let available = 1024 - backed;
         Telemetry {
             capacity_bytes: 256,
             reserved_bytes: reserved,
             used_bytes: used,
             staged_bytes: staged,
+            host_headroom_bytes: available - (reserved - backed),
             contributable_bytes: 256 - reserved,
             total_bytes: 1024,
-            available_bytes: 1024,
-            host_used_bytes: 0,
+            available_bytes: available,
+            host_used_bytes: backed,
             swap_used_bytes: None,
-            pressure_pct: 0,
+            pressure_pct: backed * 100 / 1024,
             pressure: false,
             sampled_at: 1,
             platform: "test".into(),
@@ -511,6 +514,7 @@ mod tests {
     fn unsafe_sample(policy: &Policy, reserved: u64, used: u64, staged: u64) -> Telemetry {
         Telemetry {
             pressure: true,
+            host_headroom_bytes: 0,
             contributable_bytes: 0,
             ..healthy(policy, reserved, used, staged)
         }
@@ -678,11 +682,14 @@ mod tests {
         };
         engine.leases.reserve(other, 64, 60_000, 0, 64).unwrap();
 
+        let hash = format!("{:x}", Sha256::digest(b"a"));
         let write = json!({"op":"create", "commandId":"write", "objectId":"a", "leaseVersion":1,
-            "generation":0, "uploadId":"u", "totalBytes":1, "offset":0, "chunkOffset":0});
+            "generation":0, "uploadId":"u", "totalBytes":1, "offset":0, "chunkOffset":0,
+            "chunkSha256":hash, "uploadSha256":hash});
         let written = send(&mut engine, write, b"a", 0);
         assert_eq!(written["result"]["published"], true);
         assert_eq!(written["telemetry"]["contributableBytes"], 0);
+        assert_eq!(written["telemetry"]["hostHeadroomBytes"], 1024 - 128);
         assert_eq!(written["telemetry"]["pressure"], false);
 
         let renew = json!({"op":"renew", "commandId":"renew", "leaseVersion":1,
@@ -774,5 +781,6 @@ mod tests {
         let done = send(&mut engine, release, &[], 4);
         assert_eq!(done["result"]["released"], true);
         assert_eq!(done["telemetry"]["reservedBytes"], 0);
+        assert_eq!(done["telemetry"]["hostHeadroomBytes"], 0);
     }
 }
