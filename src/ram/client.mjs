@@ -125,7 +125,8 @@ export function createRamClient({ coordinator, ca, keyId, privateKey, jobId }) {
       });
       if (done === 0) {
         sizeBytes = result.sizeBytes;
-        expectReply(offset + length <= sizeBytes);
+        // call() validated this chunk. The full caller range may still overrun the object.
+        if (offset + length > sizeBytes) fail('RAM read exceeds object size');
         output = Buffer.alloc(length);
       } else {
         expectReply(result.sizeBytes === sizeBytes);
