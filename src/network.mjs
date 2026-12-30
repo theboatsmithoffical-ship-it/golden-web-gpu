@@ -679,20 +679,20 @@ export function sweep(db, now = Date.now(), cfg = { leaseSeconds: 45, maxAttempt
   // An interrupted settlement rolls back its transaction and cannot leave posted ledger rows.
   // Drop any leftover pending marker so the unit can be settled again safely.
   db.prepare(`DELETE FROM idempotency_keys WHERE status = 'pending'`).run();
-  const expired = db.prepare(`SELECT * FROM tasks WHERE status = 'leased' AND lease_expires IS NOT NULL AND lease_expires < ?`).all(now);
-  if (expired.length > 0) {
-    withTx(db, () => {
-      for (const t of expired) {
-        if (t.attempts >= cfg.maxAttempts) {
-          db.prepare(`UPDATE tasks SET status = 'failed', error = 'lease expired', completed_at = ? WHERE id = ?`).run(now, t.id);
-          penalizeWorker(db, t.worker_id, 0.9);
-        } else {
-          db.prepare(`UPDATE tasks SET status = 'pending', worker_id = NULL, lease_expires = NULL WHERE id = ?`).run(t.id);
-          penalizeWorker(db, t.worker_id, 0.97);
-        }
+  // Read expiry under the write lock too: a competing sweep must never release
+  // the charge of a newer attempt or overwrite an already-completed task.
+  withTx(db, () => {
+    const expired = db.prepare(`SELECT * FROM tasks WHERE status = 'leased' AND lease_expires < ?`).all(now);
+    for (const t of expired) {
+      if (t.attempts >= cfg.maxAttempts) {
+        db.prepare(`UPDATE tasks SET status = 'failed', error = 'lease expired', completed_at = ? WHERE id = ?`).run(now, t.id);
+        penalizeWorker(db, t.worker_id, 0.9);
+      } else {
+        db.prepare(`UPDATE tasks SET status = 'pending', worker_id = NULL, lease_expires = NULL WHERE id = ?`).run(t.id);
+        penalizeWorker(db, t.worker_id, 0.97);
       }
-    });
-  }
+    }
+  });
   const jobs = db.prepare(`SELECT * FROM jobs WHERE status IN ('queued','running')`).all();
   for (const job of jobs) {
     for (let unit = 0; unit < job.units; unit++) {
