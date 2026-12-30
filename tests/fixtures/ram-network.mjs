@@ -59,12 +59,16 @@ function provision(dir) {
   return { env, caPath, keyPathForRequester, keys };
 }
 
-function launchWorker({ coordinator, caPath, creds, bin, register }) {
+function launchWorker({ coordinator, caPath, creds, bin, register, mixed = false }) {
   // Do not pass through requester configuration or log arbitrary child output.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(path|systemroot|comspec|pathext|home|userprofile|tmp|temp|tmpdir)$/i.test(name)));
+  // Use the built-in CPU child runner and explicit categories, avoiding Docker
+  // and local model discovery. Both protocols use the same CA and worker key.
+  if (mixed) env.GW_USE_DOCKER = '0';
+  const mode = mixed ? ['--categories', 'compute'] : ['--ram-only'];
   const child = spawn(process.execPath, [
-    'src/worker.mjs', '--ram-only', '--ram', '--ram-mb', String(capacityMiB),
+    'src/worker.mjs', ...mode, '--ram', '--ram-mb', String(capacityMiB),
     '--ram-min-free-mb', '1', '--ram-max-pressure-pct', '100', '--ram-bin', bin,
     '--coordinator', coordinator, '--ca', caPath, '--creds', creds,
     ...(register ? ['--register'] : []),
@@ -119,7 +123,7 @@ function launchWorker({ coordinator, caPath, creds, bin, register }) {
 }
 
 // Always await close() in a finally block (or register it with t.after).
-export async function startRamNetwork() {
+export async function startRamNetwork({ mixed = false } = {}) {
   const bin = enginePath();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ram-'));
   const clients = [];
@@ -153,6 +157,7 @@ export async function startRamNetwork() {
 
   try {
     const { env, caPath, keys, keyPathForRequester } = provision(dir);
+    if (mixed) env.GW_REQUIRE_SIGNED_WORKERS = '1';
     const ca = fs.readFileSync(caPath);
     const creds = path.join(dir, 'worker.json');
     function clientFor({ keyId: id = keyId, jobId: job = jobId } = {}) {
@@ -171,7 +176,7 @@ export async function startRamNetwork() {
     }
     async function startWorker() {
       if (worker) throw new Error('RAM worker already started');
-      worker = launchWorker({ coordinator, caPath, creds, bin, register: !workerId });
+      worker = launchWorker({ coordinator, caPath, creds, bin, register: !workerId, mixed });
       const id = await worker.ready;
       if (workerId && id !== workerId) throw new Error('Worker identity changed on reconnect');
       workerId = id;
@@ -185,6 +190,7 @@ export async function startRamNetwork() {
         GW_COORDINATOR: coordinator, GW_TLS_CA: caPath, GW_RAM_PRIVATE_KEY: keyPathForRequester,
         GW_RAM_KEY_ID: keyId, GW_RAM_JOB_ID: jobId, GW_RAM_WORKER_ID: workerId,
       },
+      get server() { return server; },
       get db() { return db; },
       get client() { return client; },
       addProvider() {
