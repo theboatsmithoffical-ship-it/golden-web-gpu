@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startRamNetwork } from '../fixtures/ram-network.mjs';
 
 const stale = { code: 'STALE', status: 409 };
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function waitFor(description, condition, timeoutMs) {
   const deadline = performance.now() + timeoutMs;
@@ -24,12 +25,16 @@ async function published(t, ttlMs = 120_000) {
   const { allocationId, bootId, leaseVersion } = lease;
   const object = { allocationId, bootId, leaseVersion, objectId: randomUUID() };
   const data = randomBytes(4096);
+  const digest = sha256(data);
   const write = {
     op: 'create', ...object, generation: 0, requestId: randomUUID(),
     uploadId: randomUUID(), offset: 0, chunkOffset: 0, totalBytes: data.length,
+    uploadSha256: digest, chunkSha256: digest,
   };
   const ack = await client.call(write, data);
-  assert.deepEqual(ack.result, { published: true, objectId: object.objectId, generation: 1, sizeBytes: data.length });
+  assert.deepEqual(ack.result, {
+    published: true, objectId: object.objectId, generation: 1, sizeBytes: data.length, objectSha256: digest,
+  });
   const read = { ...object, generation: 1, offset: 0, length: data.length };
   assert.ok((await client.get(read)).equals(data));
   assert.equal(net.allocationStatus(allocationId), 'active');
@@ -48,7 +53,9 @@ test('RAM coordinator restart retains the write receipt but fences the acknowled
   assert.deepEqual(await client.call(write, data), ack);
   const altered = Buffer.from(data);
   altered[0] ^= 1;
-  await assert.rejects(client.call(write, altered), { code: 'CONFLICT', status: 409 });
+  const digest = sha256(altered);
+  await assert.rejects(client.call({ ...write, uploadSha256: digest, chunkSha256: digest }, altered),
+    { code: 'CONFLICT', status: 409 });
   await assert.rejects(client.get(read), stale);
   await assert.rejects(client.renew({ ...lease, ttlMs: 240_000 }), stale);
   await assert.rejects(client.release(lease), stale);
@@ -110,6 +117,7 @@ test('RAM TTL expires the live lease, committed bytes and unfinished upload on t
   const { result } = await client.call({
     op: 'put', ...object, generation: 1, uploadId: randomUUID(),
     totalBytes: 2 * data.length, offset: 0, chunkOffset: 0,
+    uploadSha256: sha256(Buffer.concat([data, data])), chunkSha256: sha256(data),
   }, data);
   assert.equal(result.published, false);
   assert.equal(net.telemetry().stagedBytes, data.length);
