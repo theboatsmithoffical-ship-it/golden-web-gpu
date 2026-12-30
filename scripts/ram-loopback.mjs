@@ -17,16 +17,19 @@ const host = '127.0.0.1';
 const keyId = 'demo-key';
 const jobId = 'job_loopback';
 const limits = ['ram-min-free-mb', 'ram-max-percent', 'ram-max-allocations', 'ram-max-pressure-pct', 'ram-max-lifetime-ms'];
-const benchmark = ['warmups', 'runs', 'sizes'];
-const usage = `Usage: node scripts/ram-loopback.mjs [--ram-mb 32] [--benchmark [--warmups N] [--runs N] [--sizes BYTES,...]]
+const benchmark = ['warmups', 'runs', 'sizes', 'concurrency', 'timeout-ms', 'network'];
+const usage = `Usage: node scripts/ram-loopback.mjs [--ram-mb 32] [--demo-bytes N] [--benchmark [options]]
 Run npm run ram:build first, or set GW_RAM_BIN. Requires OpenSSL.
 Starts an ephemeral HTTPS coordinator and RAM-only worker on this host, then runs
 the verified demo and optionally the loopback benchmark. The demo reserves the
 payload plus the staged patch (1,048,579 + 32 bytes by default). Each benchmark
 lease reserves only its payload (64 KiB, 1 MiB or 8 MiB by default).
+--demo-bytes overrides GW_RAM_DEMO_BYTES (262145..67108864; 614400 for 600 KiB).
+Benchmark options: --warmups N --runs N --sizes BYTES,... --concurrency N
+  --timeout-ms MS --network LABEL. Topology is always loopback.
 The worker honors GW_RAM_MB and these owner limits:
   ${limits.map(name => `--${name}`).join(' ')}
-Example: node scripts/ram-loopback.mjs --benchmark --warmups 1 --runs 5 --sizes 65536,1048576`;
+Example: node scripts/ram-loopback.mjs --demo-bytes 614400 --benchmark --warmups 1 --runs 10 --sizes 65536,1048576,8388608 --concurrency 1`;
 
 class LoopbackError extends Error {}
 
@@ -88,7 +91,7 @@ function checkProvider(db, workerId, phase, cap) {
   }
 }
 
-async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
+async function run(dir, bin, mb, ownerArgs, benchmarkArgs, demoBytes) {
   let tls;
   try { tls = createRamTls(dir); }
   catch { throw new LoopbackError('Could not generate localhost TLS certificate. Check OpenSSL.'); }
@@ -139,13 +142,15 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
     };
     const cap = Number(mb) * 1024 ** 2;
     checkProvider(db, workerId, 'before', cap);
-    async function invoke(name, args, timeoutMs) {
-      requester = startNode([`scripts/ram-${name}.mjs`, ...args], clientEnv);
+    async function invoke(name, args, timeoutMs, env = clientEnv) {
+      requester = startNode([`scripts/ram-${name}.mjs`, ...args], env);
       const code = await watch(requester.done, timeoutMs, name);
       if (code !== 0) throw new LoopbackError(`RAM ${name} failed`);
       checkProvider(db, workerId, `after-${name}-release`, cap);
     }
-    await invoke('demo', [], 180_000);
+    const demoEnv = { ...clientEnv };
+    if (demoBytes !== undefined) demoEnv.GW_RAM_DEMO_BYTES = demoBytes;
+    await invoke('demo', [], 180_000, demoEnv);
     if (benchmarkArgs) await invoke('benchmark', ['--topology', 'loopback', ...benchmarkArgs], 900_000);
   } finally {
     // Keep the coordinator up while the provider stops its engine and sends bye.
@@ -174,11 +179,15 @@ async function run(dir, bin, mb, ownerArgs, benchmarkArgs) {
 async function main() {
   const { values } = parseArgs({ options: {
     help: { type: 'boolean', short: 'h' }, benchmark: { type: 'boolean' },
-    ...Object.fromEntries(['ram-mb', ...limits, ...benchmark].map(key => [key, { type: 'string' }])),
+    ...Object.fromEntries(['ram-mb', 'demo-bytes', ...limits, ...benchmark].map(key => [key, { type: 'string' }])),
   } });
   if (values.help) return console.log(usage);
   const tail = benchmark.flatMap(key => values[key] === undefined ? [] : [`--${key}`, values[key]]);
   if (!values.benchmark && tail.length) throw new LoopbackError('Benchmark options require --benchmark');
+  const demoBytes = values['demo-bytes'] ?? process.env.GW_RAM_DEMO_BYTES;
+  if (demoBytes !== undefined && (!/^\d+$/.test(demoBytes) || Number(demoBytes) < 262145 || Number(demoBytes) > 67108864)) {
+    throw new LoopbackError('--demo-bytes or GW_RAM_DEMO_BYTES must be an integer in 262145..67108864');
+  }
   const setting = key => values[key] ?? process.env[`GW_${key.toUpperCase().replaceAll('-', '_')}`];
   const mb = setting('ram-mb') ?? '32';
   if (!/^\d+$/.test(mb) || !Number.isSafeInteger(Number(mb) * 1024 ** 2) || Number(mb) < 1) {
@@ -200,7 +209,7 @@ async function main() {
     throw new LoopbackError('Missing RAM engine. Run npm run ram:build or set GW_RAM_BIN.');
   }
   const dir = mkdtempSync(join(tmpdir(), 'gw-ram-loopback-'));
-  try { await run(dir, bin, mb, ownerArgs, values.benchmark ? tail : null); }
+  try { await run(dir, bin, mb, ownerArgs, values.benchmark ? tail : null, demoBytes); }
   finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 }
 
