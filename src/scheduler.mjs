@@ -18,6 +18,7 @@ export async function nodeProfile() {
     cpu,
     gpus,
     utilization: util,
+    lastSeen: Date.now(),
     capacity: availableCapacity(cpu, util),
     backends: [...new Set(['cpu', ...gpus.map((g) => g.backend)])],
   };
@@ -26,18 +27,19 @@ export async function nodeProfile() {
 // Both local discovery and coordinator workerProfile snapshots use this gate.
 // Every backend needs host cores and local RAM, even a dedicated GPU job.
 export function chooseBackend(profile, task = {}, now = Date.now()) {
-  if (!profile || profile.online === false || profile.pressure ||
+  if (!profile || !task || profile.ramOnly || profile.online === false || profile.pressure ||
       (profile.status !== undefined && profile.status !== 'online') ||
-      (profile.lastSeen !== undefined && now - profile.lastSeen > WORKER_TTL_MS) ||
-      (profile.freshUntil !== undefined && now >= profile.freshUntil) ||
-      (profile.capacity !== undefined && !(profile.capacity > 0)) ||
+      (profile.lastSeen !== undefined && !(now - profile.lastSeen <= WORKER_TTL_MS)) ||
+      (profile.freshUntil !== undefined && !(now < profile.freshUntil)) ||
+      (profile.capacity !== undefined && (!Number.isFinite(profile.capacity) || profile.capacity <= 0)) ||
       (profile.activeTasks ?? 0) >= profile.maxConcurrent ||
       (task.category && profile.categories && !profile.categories.includes(task.category))) return null;
 
   const need = taskResources(task, profile.runnerBytes);
   const cores = profile.cpu?.physicalCores ?? profile.cpuCores;
-  const local = profile.localBytes ?? mibBytes(profile.utilization?.freeRamMb ??
-    profile.cpu?.freeRamMb ?? profile.cpu?.ramMb ?? profile.ramMb ?? 0);
+  const available = profile.utilization?.freeRamMb ?? profile.cpu?.freeRamMb;
+  const total = profile.cpu?.ramMb ?? profile.ramMb ?? available ?? 0;
+  const local = profile.localBytes ?? Math.min(mibBytes(total), mibBytes(available ?? total));
   if (!need || !(cores >= need.cores) || !Number.isSafeInteger(local) || local < need.localBytes) return null;
   if (!need.vramBytes) return 'cpu';
 
@@ -52,10 +54,11 @@ export function chooseBackend(profile, task = {}, now = Date.now()) {
 export function rankNodes(nodes, task = {}, now = Date.now()) {
   const scored = [];
   for (const n of nodes) {
-    const backend = chooseBackend(n.profile || n, task, now);
+    if (!n) continue;
+    const profile = Object.hasOwn(n, 'profile') ? n.profile : n;
+    const backend = chooseBackend(profile, task, now);
     if (!backend) continue;
-    const cap = (n.profile || n).capacity ?? 0;
-    scored.push({ node: n, backend, score: cap });
+    scored.push({ node: n, backend, score: profile.capacity ?? 0 });
   }
   scored.sort((a, b) => b.score - a.score);
   return scored;
