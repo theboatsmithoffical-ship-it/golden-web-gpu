@@ -125,6 +125,17 @@ test('RAM telemetry requires a complete, consistent sample and allows nullable s
   ]) assert.throws(() => validateTelemetry({ ...t, ...changes }), invalid);
 });
 
+test('RAM host headroom is optional and may remain positive under pressure', () => {
+  const pressured = { ...telemetry, pressure: true, contributableBytes: 0 };
+  for (const hostHeadroomBytes of [0, telemetry.availableBytes]) {
+    const sample = { ...pressured, hostHeadroomBytes };
+    assert.equal(validateTelemetry(sample), sample);
+  }
+  for (const hostHeadroomBytes of [null, undefined, -1, 0.5, '1', telemetry.availableBytes + 1, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validateTelemetry({ ...telemetry, hostHeadroomBytes }), invalid);
+  }
+});
+
 test('RAM probe loss preserves live reservations for cleanup but blocks new contributions', () => {
   const lost = {
     ...telemetry, capacityBytes: 0, totalBytes: 0, availableBytes: 0, hostUsedBytes: 0, swapUsedBytes: null,
