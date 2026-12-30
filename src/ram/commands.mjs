@@ -117,6 +117,10 @@ export function validateTelemetry(t) {
       t.hostUsedBytes !== t.totalBytes - t.availableBytes) {
     invalid('Inconsistent host memory counters');
   }
+  if (Object.hasOwn(t, 'hostHeadroomBytes') &&
+      (!uint(t.hostHeadroomBytes) || t.hostHeadroomBytes > t.availableBytes)) {
+    invalid('Invalid hostHeadroomBytes');
+  }
   // A failed probe can drop capacity below live reservations until cleanup.
   // Outside pressure a negative remainder rejects even a zero contribution.
   const remaining = t.pressure ? 0 : Math.min(t.capacityBytes - t.reservedBytes, t.availableBytes);
