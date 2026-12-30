@@ -429,6 +429,25 @@ mod tests {
     }
 
     #[test]
+    fn full_slots_allow_existing_writes_and_reopen_on_release_or_expiry() {
+        let mut leases = Leases::<u8>::new(1, 100);
+        assert!(leases.can_reserve());
+        leases.reserve(id("a"), 1, 50, 0, 10).unwrap();
+        assert!(!leases.can_reserve());
+        assert_eq!(leases.reserve(id("b"), 1, 60, 1, 9), Err("CAPACITY"));
+        *leases.get_mut(id("a"), 1).unwrap().0 = 42;
+        assert_eq!(*leases.get_mut(id("a"), 2).unwrap().0, 42);
+
+        leases.release(id("a"), 2).unwrap();
+        assert!(leases.can_reserve());
+        leases.reserve(id("b"), 1, 60, 2, 10).unwrap();
+        leases.expire(59);
+        assert!(!leases.can_reserve());
+        leases.expire(60);
+        assert!(leases.can_reserve());
+    }
+
+    #[test]
     fn churn_cannot_evict_an_unexpired_tombstone() {
         let mut leases = Leases::<()>::new(1, 100);
         for n in 0..=EXTRA_RETIRED_SLOTS {
@@ -436,11 +455,16 @@ mod tests {
             leases.reserve(id(&key), 1, 100, 0, 1).unwrap();
             leases.release(id(&key), 0).unwrap();
         }
+        assert_eq!(leases.reserved(), 0);
+        assert!(!leases.can_reserve());
         assert_eq!(leases.reserve(id("new"), 1, 100, 0, 1), Err("CAPACITY"));
         assert_eq!(
             leases.reserve(id("0"), 1, 300_001, 299_999, 1),
             Err("STALE")
         );
+        assert!(!leases.can_reserve());
+        leases.expire(300_000);
+        assert!(leases.can_reserve());
         leases.reserve(id("0"), 1, 300_001, 300_000, 1).unwrap();
         assert_eq!(leases.entries.len(), 1);
     }
