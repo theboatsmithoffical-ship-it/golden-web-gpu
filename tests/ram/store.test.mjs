@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { openDb } from '../../src/db.mjs';
 import { createRamStore } from '../../src/ram/store.mjs';
 
 const now = 1_800_000_000_000;
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const reserve = { op: 'reserve', jobId: 'job', requestId: 'first', bytes: 80, ttlMs: 30_000 };
 
 function sample(reservedBytes = 0, overrides = {}) {
@@ -32,9 +34,10 @@ function leaseFor(slot) {
   return { allocationId, bootId, workerId, bytes, expiresAt, leaseVersion };
 }
 
-function complete(store, slot, result, telemetry = sample(80), replySize = 0) {
+function complete(store, slot, result, telemetry = sample(80), bytes = Buffer.alloc(0)) {
   const { bootId, commandId } = slot.command;
-  return store.complete(slot, { ok: true, commandId, bootId, result, telemetry }, replySize, 'reply', now);
+  return store.complete(slot, { ok: true, commandId, bootId, result, telemetry }, bytes.length, 'reply', now,
+    bytes.length ? sha256(bytes) : undefined);
 }
 
 test('pending bytes are exclusive, and only matching confirmations create leases and receipts', t => {
@@ -84,25 +87,31 @@ test('lease ownership, renewal, stale-version rejection and idempotent release s
 });
 
 test('object generations, read ranges and usage change only with validated worker replies', t => {
-  const { store, begin, allocation } = setup(t);
+  const { db, store, begin, allocation } = setup(t);
   const slot = begin(reserve);
   complete(store, slot, leaseFor(slot));
   const ref = { jobId: 'job', allocationId: slot.command.allocationId, bootId: 'boot', leaseVersion: 1, objectId: 'o' };
+  const data = Buffer.from('0123456789abcdef');
+  const objectSha256 = sha256(data);
   const write = { ...ref, op: 'create', requestId: 'write', generation: 0, uploadId: 'u',
-    totalBytes: 16, offset: 0, chunkOffset: 0 };
+    totalBytes: 16, offset: 0, chunkOffset: 0, chunkSha256: objectSha256, uploadSha256: objectSha256 };
   const create = begin(write, 'alice', 16);
-  const meta = { objectId: 'o', generation: 1, sizeBytes: 16 };
+  const meta = { objectId: 'o', generation: 1, sizeBytes: 16, objectSha256 };
   const t1 = sample(80, { usedBytes: 16 });
   const outcome = complete(store, create, { ...meta, published: true }, t1);
+  assert.equal(db.prepare('SELECT object_sha256 FROM ram_objects').get().object_sha256, objectSha256);
   assert.deepEqual(begin(write, 'alice', 16).outcome, outcome);
   const get = { ...ref, op: 'get', requestId: 'read', generation: 1, offset: 7, length: 9 };
   assert.equal(begin({ ...get, generation: 2 }).outcome.code, 'STALE');
   assert.equal(begin({ ...get, offset: 8 }).outcome.code, 'INVALID');
   const read = begin(get);
-  const result = { ...meta, offset: get.offset, length: get.length };
-  assert.throws(() => complete(store, read, result, t1, 8), { code: 'INVALID' });
-  assert.throws(() => complete(store, read, { ...result, offset: 0 }, t1, 9), { code: 'INVALID' });
-  complete(store, read, result, t1, 9);
+  const bytes = data.subarray(get.offset);
+  const result = { ...meta, offset: get.offset, length: get.length, chunkSha256: sha256(bytes) };
+  assert.throws(() => complete(store, read, result, t1, bytes.subarray(1)), { code: 'INVALID' });
+  assert.throws(() => complete(store, read, { ...result, offset: 0 }, t1, bytes), { code: 'INVALID' });
+  assert.throws(() => complete(store, read, result, t1, Buffer.alloc(bytes.length)), { code: 'INVALID' });
+  assert.equal(allocation().read_bytes, 0);
+  complete(store, read, result, t1, bytes);
   assert.equal(allocation().written_bytes, 16);
   assert.equal(allocation().read_bytes, 9);
   const del = begin({ ...ref, op: 'delete', requestId: 'del', generation: 1 });
