@@ -204,13 +204,20 @@ impl Engine {
                 return Err("CONFLICT");
             }
             if let Some(ack) = &receipt.mutation {
-                if ack.is_ok() && op != "release" {
-                    // An exact retry can recover a lost ACK, never a retired handle.
-                    self.leases
-                        .expires_at(&fields.id("allocationId")?)
-                        .ok_or("STALE")?;
+                let result = ack.as_ref().map_err(|&code| code)?;
+                if op != "release" {
+                    // A renewal ACK belongs to the new version. Recover it only
+                    // while that version is live, even if the lease still exists.
+                    let version = result.get("leaseVersion").and_then(Value::as_u64);
+                    let id = Identity {
+                        allocation_id: &fields.id("allocationId")?,
+                        principal: &fields.id("principal")?,
+                        job_id: &fields.id("jobId")?,
+                        lease_version: version.unwrap_or(fields.number("leaseVersion")?),
+                    };
+                    self.leases.get_mut(id, now_ms)?;
                 }
-                return ack.clone().map(|result| (result, Vec::new()));
+                return Ok((result.clone(), Vec::new()));
             }
             return self.apply(&op, fields, &frame.bytes, now_ms);
         }
@@ -272,7 +279,7 @@ impl Engine {
                 let offer = self.admission()?;
                 self.leases.reserve(id, bytes, expires, now_ms, offer)?;
                 self.worker_id = Some(worker);
-                self.reservation(id, bytes, expires)
+                self.reservation(id, bytes)?
             }
             "renew" => {
                 let expires = fields.deadline("newExpiresAt")?;
@@ -285,8 +292,7 @@ impl Engine {
                         ..id
                     },
                     bytes,
-                    expires,
-                )
+                )?
             }
             "release" => {
                 fields.finish()?;
@@ -329,11 +335,12 @@ impl Engine {
         Ok((result, Vec::new()))
     }
 
-    fn reservation(&self, id: Identity<'_>, bytes: u64, expires: u64) -> Value {
-        json!({
+    fn reservation(&self, id: Identity<'_>, bytes: u64) -> Checked<Value> {
+        let expires = self.leases.expires_at(id.allocation_id).ok_or("STALE")?;
+        Ok(json!({
             "allocationId":id.allocation_id, "bootId":self.boot_id, "leaseVersion":id.lease_version,
             "workerId":self.worker_id, "bytes":bytes, "expiresAt":expires
-        })
+        }))
     }
 }
 
