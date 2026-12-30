@@ -82,9 +82,13 @@ export function objectOffer(db, row, t, now) {
   const live = liveBytes(db, row, now);
   const offer = Math.min(t.contributableBytes, t.capacityBytes - live);
   const held = computeCommitments(db, row.worker_id, runnerFloor(t));
-  if (!held.activeTasks) return offer;
-  const worker = db.prepare('SELECT ram_mb FROM workers WHERE id=?').get(row.worker_id);
-  return Math.min(offer, hostBudget(t, live, mibBytes(worker?.ram_mb), held.localBytes));
+  // M4 RAM-only providers have no workload field. When provided, enforce the
+  // host limit even before the first compute task starts.
+  if (!held.activeTasks && t.hostHeadroomBytes === undefined) return offer;
+  const hardware = held.activeTasks
+    ? mibBytes(db.prepare('SELECT ram_mb FROM workers WHERE id=?').get(row.worker_id)?.ram_mb)
+    : t.totalBytes;
+  return Math.min(offer, hostBudget(t, live, hardware, held.localBytes));
 }
 
 // A private scheduling snapshot, never a public inventory or job-supplied
@@ -111,10 +115,14 @@ export function workerProfile(db, worker, cfg, now = Date.now()) {
       .get(worker.id)?.pending_bytes ?? 0;
     localBytes = hostBudget(t, liveBytes(db, row, now) + pending, hardware, held.localBytes);
   }
+  // Older registrations could truncate the device JSON at 4,000 characters.
+  // Keep the recorded primary device rather than stopping all quorum checks.
+  let gpus;
+  try { gpus = JSON.parse(worker.gpus); } catch { gpus = null; }
   return {
     status: worker.status, lastSeen: worker.last_seen, freshUntil: row?.fresh_until,
     categories: JSON.parse(worker.categories), cpuCores: worker.cpu_cores,
-    gpus: worker.gpus ? JSON.parse(worker.gpus) : [], vramMb: worker.vram_mb,
+    gpus: Array.isArray(gpus) ? gpus : [], vramMb: worker.vram_mb,
     localBytes, runnerBytes, vramCommittedBytes: held.vramBytes,
     activeTasks: held.activeTasks, maxConcurrent: worker.max_concurrent,
     capacity: 1 - held.activeTasks / worker.max_concurrent,
