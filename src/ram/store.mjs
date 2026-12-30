@@ -35,6 +35,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS ram_objects (
     allocation_id TEXT NOT NULL REFERENCES ram_allocations(allocation_id) ON DELETE CASCADE,
     object_id TEXT NOT NULL, generation INTEGER NOT NULL, size_bytes INTEGER NOT NULL,
+    object_sha256 TEXT,
     PRIMARY KEY(allocation_id, object_id)
   );
   CREATE TRIGGER IF NOT EXISTS ram_free_objects AFTER UPDATE OF status ON ram_allocations
@@ -87,6 +88,11 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
   const requesterLimit = byteLimit('GW_RAM_MAX_REQUESTER_BYTES', maxRequesterBytes);
   const jobLimit = byteLimit('GW_RAM_MAX_JOB_BYTES', maxJobBytes);
   db.exec(schema);
+  // Legacy objects have no trusted digest. Startup recovery below retires
+  // their volatile leases; only a confirmed publication supplies a digest.
+  if (!db.prepare('PRAGMA table_info(ram_objects)').all().some(col => col.name === 'object_sha256')) {
+    db.exec('ALTER TABLE ram_objects ADD COLUMN object_sha256 TEXT');
+  }
   const provider = db.prepare('SELECT * FROM ram_providers WHERE worker_id=?');
   const lease = db.prepare('SELECT * FROM ram_allocations WHERE allocation_id=?');
   const object = db.prepare('SELECT * FROM ram_objects WHERE allocation_id=? AND object_id=?');
@@ -233,6 +239,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
       if (c.op === 'patch') check(c.totalBytes <= o.size_bytes - c.offset);
       slot.objectSize = o.size_bytes;
       slot.generation = o.generation;
+      slot.objectSha256 = o.object_sha256;
     }
     return slot;
   }
@@ -296,11 +303,11 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
     } else if (c.op === 'release') {
       db.prepare(`UPDATE ram_allocations SET status='released' WHERE allocation_id=?`).run(c.allocationId);
     } else if (result.published) {
-      db.prepare('INSERT OR REPLACE INTO ram_objects VALUES (?,?,?,?)')
-        .run(c.allocationId, c.objectId, result.generation, result.sizeBytes);
+      db.prepare(`INSERT OR REPLACE INTO ram_objects(allocation_id,object_id,generation,size_bytes,object_sha256)
+        VALUES (?,?,?,?,?)`).run(c.allocationId, c.objectId, result.generation, result.sizeBytes, result.objectSha256);
     } else if (c.op === 'delete') {
       // Zero-length objects are forbidden; retain a tombstone until lease end.
-      db.prepare('UPDATE ram_objects SET size_bytes=0 WHERE allocation_id=? AND object_id=?')
+      db.prepare('UPDATE ram_objects SET size_bytes=0,object_sha256=NULL WHERE allocation_id=? AND object_id=?')
         .run(c.allocationId, c.objectId);
     }
     // Fixed-size usage counters per lease, in the same transaction as its receipt.
@@ -308,7 +315,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
       read_bytes=read_bytes+? WHERE allocation_id=?`).run(slot.payloadSize, replySize, c.allocationId);
   }
 
-  function complete(slot, header, replySize, digest, now) {
+  function complete(slot, header, replySize, digest, now, replySha256) {
     return withTx(db, () => {
       const { command: c, workerId } = slot;
       const row = session(workerId, c.bootId, now);
@@ -317,7 +324,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
         const a = owned(c);
         check(a.status === 'active' && a.worker_id === workerId && a.expires_at > now, 'STALE');
       }
-      const outcome = confirm(slot, header, replySize);
+      const outcome = confirm(slot, header, replySize, replySha256);
       updateSample(row, header.telemetry, now);
       record(c, outcome);
       if (outcome.ok) apply(slot, outcome.result, replySize, now);
