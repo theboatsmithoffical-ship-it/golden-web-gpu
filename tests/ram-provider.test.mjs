@@ -64,6 +64,30 @@ test('RAM CLI overrides environment limits and converts MiB to exact bytes', t =
   assert.equal(config.maxLifetimeMs, 60000);
 });
 
+test('RAM CLI checks runner and total owner limits independently before enrollment', t => {
+  const { dir, env } = fixture(t);
+  const mib = 1024 ** 2;
+  function status(flags, error) {
+    const child = spawnSync(process.execPath, [worker, '--ram', '--ram-mb', '32', '--status', ...flags], {
+      cwd: dir, env: { SystemRoot: process.env.SystemRoot, ...env }, encoding: 'utf8', timeout: 10_000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, error ? 1 : 0, child.stderr);
+    if (error) return assert.match(child.stderr, error);
+    const { runnerBytes, maxRamBytes } = JSON.parse(child.stdout).ram;
+    return [runnerBytes, maxRamBytes];
+  }
+  assert.deepEqual(status([]), [512 * mib, 2048 * mib]);
+  assert.deepEqual(status(['--memory-mb', '1', '--max-ram-mb', '80']), [64 * mib, 80 * mib]);
+  assert.deepEqual(status(['--ram-only', '--max-ram-mb', '32']), [0, 32 * mib]);
+  status(['--memory-mb', '1', '--max-ram-mb', '63'], /--max-ram-mb/);
+  status(['--ram-only', '--max-ram-mb', '31'], /--max-ram-mb/);
+  for (const flags of [['--memory-mb', '0'], ['--memory-mb', '1.5'], ['--max-ram-mb', '8589934592'],
+    ['--memory-mb', '128', '--memory-mb', '64'], ['--max-ram-mb'], ['--max-ram-mb=80']]) {
+    status(flags, /--(?:memory|max-ram)-mb/);
+  }
+});
+
 test('RAM enrollment refuses insecure settings and non-origin coordinator URLs', t => {
   const { env } = fixture(t);
   for (const url of ['http://localhost', 'https://user@localhost', 'https://localhost/path', 'https://localhost?q=1']) {
