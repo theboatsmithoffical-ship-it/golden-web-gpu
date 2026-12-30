@@ -149,7 +149,7 @@ export function createRamCoordinator({ db, cfg, env = process.env, tlsOpts }) {
     }
     check(slot.delivered && slot.command.bootId === bootId && !deadline(slot, now), 'STALE');
     let outcome;
-    try { outcome = store.complete(slot, header, bytes.length, hash, now); }
+    try { outcome = store.complete(slot, header, bytes.length, hash, now, bytes.length ? digest(bytes) : undefined); }
     catch (err) {
       cancel(slot, 'UNAVAILABLE');
       throw err;
