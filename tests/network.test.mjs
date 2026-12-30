@@ -177,6 +177,21 @@ test('cheating worker: wrong result is rejected by the oracle, tiebreak decides,
   assert.equal(checkInvariant(db).balanced, true);
 });
 
+test('tiebreak: spawned replica stores the same input_hash as its unit', () => {
+  const { db, w1, w2, now } = setup();
+  const job = submitJob(db, { requester: 'alice', category: 'compute', units: 1, spec: { op: 'mandelbrot', width: 8, height: 8, iterations: 20 } }, CFG, now);
+  const a1 = claimTask(db, w1.id, w1.token, CFG, now);
+  const a2 = claimTask(db, w2.id, w2.token, CFG, now);
+  completeTask(db, w1.id, w1.token, a1.task.id, runOp(a1.job.spec), CFG, now);
+  completeTask(db, w2.id, w2.token, a2.task.id, { result: { fake: 1 }, hash: 'deadbeef' }, CFG, now);
+
+  const rows = db.prepare('SELECT input_hash, tiebreak FROM tasks WHERE job_id = ? AND unit = 0').all(job.id);
+  assert.equal(rows.length, 3);
+  assert.equal(rows.filter((r) => r.tiebreak === 1).length, 1);
+  assert.ok(rows.every((r) => typeof r.input_hash === 'string' && r.input_hash.length === 64));
+  assert.equal(new Set(rows.map((r) => r.input_hash)).size, 1);
+});
+
 test('worker failures: retries exhaust, unit is refunded, job fails, no worker is paid', () => {
   const { db, w1, w2, now } = setup();
   const before = balance(db, 'alice');
