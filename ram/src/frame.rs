@@ -50,3 +50,47 @@ impl Frame {
         output.flush()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    #[test]
+    fn split_prefix_coalesced_frames_and_binary_payload() {
+        let mut wire = Vec::new();
+        let first = Frame {
+            header: "{}".into(),
+            bytes: vec![0, 255, b'\n'],
+        };
+        first.write(&mut wire).unwrap();
+        assert_eq!(&wire, b"\0\0\0\x02\0\0\0\x03{}\0\xff\n");
+        let largest = Frame {
+            header: format!("{{{}}}", " ".repeat(MAX_HEADER - 2)),
+            bytes: vec![0xff; MAX_CHUNK],
+        };
+        largest.write(&mut wire).unwrap();
+        let mut input = BufReader::with_capacity(1, wire.as_slice());
+        for expected in [first, largest] {
+            let actual = Frame::read(&mut input).unwrap().unwrap();
+            assert_eq!(actual.header, expected.header);
+            assert_eq!(actual.bytes, expected.bytes);
+        }
+        assert!(Frame::read(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_prefix_before_body_and_rejects_every_truncation() {
+        for (head, bytes) in [(0u32, 0u32), (1, 0), (8193, 0), (2, 262_145), (2, u32::MAX)] {
+            let prefix = [head.to_be_bytes(), bytes.to_be_bytes()].concat();
+            let err = Frame::read(&mut prefix.as_slice()).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let wire = b"\0\0\0\x02\0\0\0\x02{}ab";
+        for end in 1..wire.len() {
+            let err = Frame::read(&mut &wire[..end]).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        assert!(Frame::read(&mut &b"\0\0\0\x02\0\0\0\0{\xff"[..]).is_err());
+    }
+}
