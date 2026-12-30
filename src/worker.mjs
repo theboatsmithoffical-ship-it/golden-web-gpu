@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { detectGpus, primaryGpu } from './gpu.mjs';
 import { createHostControls, runSandboxed } from './sandbox.mjs';
 import { redactString } from './redact.mjs';
+import { checkRamCredentials, readRamOptions } from './ram/provider.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER = path.join(HERE, 'job-runner.mjs');
@@ -57,10 +58,15 @@ export function executeAssignment(assignment, { memoryMb = 512, timeoutMs = 6000
   });
 }
 
-export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {} }) {
+export function createWorker({ coordinator, workerId, token: initialToken, tokenExpiresAt: initialTokenExpiresAt = null, onTokenRotated = null, privateKey = null, pollMs = 300, maxTasks = Infinity, timeoutMs = 60000, memoryMb = 512, heartbeatMs = 10000, env = process.env, fetchImpl = fetch, log = () => {}, ram = null, onRamReady = null }) {
+  if (ram) {
+    checkRamCredentials({ coordinator, workerId, privateKey }, ram.coordinator);
+    fetchImpl = ram.fetchImpl;
+  }
   const base = coordinator.replace(/\/$/, '');
   let stopping = false;
-  let token = initialToken;
+  let relay = null;
+  let token = ram ? null : initialToken;
   let tokenExpiresAt = initialTokenExpiresAt;
   let rotating = false;
   const ROTATE_LEAD_MS = 24 * 60 * 60 * 1000;
@@ -69,7 +75,8 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
 
   async function api(method, urlPath, body) {
     const rawBody = body === undefined ? '' : JSON.stringify(body);
-    const headers = { 'content-type': 'application/json', 'x-gw-worker': workerId, authorization: `Bearer ${token}` };
+    const headers = { 'content-type': 'application/json', 'x-gw-worker': workerId };
+    if (!ram) headers.authorization = `Bearer ${token}`;
     if (privateKey) {
       const ts = String(Date.now());
       const nonce = randomUUID();
@@ -115,13 +122,40 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     state.running = true;
     let lastBeat = 0;
     try {
+      if (ram) {
+        // Registration creates an online compute worker. Withdraw that slot
+        // before hello in RAM-only mode, including when reusing an identity.
+        const status = ram.only ? 'paused' : 'online';
+        const updated = await api('POST', `/api/workers/${workerId}/status`, { status });
+        if (!updated?.ok || updated.status !== status) throw new Error('Worker status not accepted');
+        const { createRamRelay } = await import('./ram/relay.mjs');
+        if (stopping) return state;
+        relay = createRamRelay({ ...ram, coordinator, workerId, privateKey });
+        await relay.start();
+        if (stopping) return state;
+        onRamReady?.(workerId);
+        if (ram.only) {
+          const error = await relay.done;
+          if (error) throw error;
+          return state;
+        }
+        // Polling and IPC continue even while a compute assignment is running.
+        relay.done.then(error => { if (error) log(`RAM provider stopped: ${error.message}`); });
+      }
       while (!stopping && state.tasksDone + state.tasksFailed < maxTasks) {
         if (!hostControls.canAcceptWork()) { await sleep(pollMs); continue; }
         await maybeRotateToken();
         const now = Date.now();
         if (now - lastBeat >= heartbeatMs) {
-          await beat(); lastBeat = now;
+          try { await beat(); lastBeat = now; }
+          catch (err) {
+            if (!ram) throw err;
+            state.lastError = String(err.message || err);
+            await sleep(Math.max(1000, pollMs));
+            continue;
+          }
         }
+        if (stopping) break;
         let assignment = null;
         try {
           assignment = (await api('POST', `/api/workers/${workerId}/claim`, {}))?.assignment || null;
@@ -146,7 +180,10 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
           log(`task ${taskId} failed: ${state.lastError}`);
         }
       }
+    } catch (err) {
+      if (!ram || !stopping) throw err;
     } finally {
+      if (relay) await relay.stop();
       state.running = false;
     }
     return state;
@@ -166,18 +203,27 @@ export function createWorker({ coordinator, workerId, token: initialToken, token
     async stop() {
       stopping = true;
       hostControls.disconnect();
+      const stopped = relay?.stop();
       try { await api('POST', `/api/workers/${workerId}/status`, { status: 'stopped' }); } catch { /* best effort */ }
+      await stopped;
     },
     pause() { hostControls.pause(); },
     resume() { hostControls.resume(); },
-    disconnect() { hostControls.disconnect(); stopping = true; },
+    disconnect() { hostControls.disconnect(); stopping = true; return relay?.stop(); },
     reconnect() {
       hostControls.reconnect();
+      if (ram && stopping && state.running) {
+        return loopPromise.then(() => hostControls.isConnected() ? start() : state);
+      }
       stopping = false;
       if (!state.running) loopPromise = runLoop();
       return loopPromise;
     },
-    hostStatus() { return hostControls.status(); },
+    hostStatus() {
+      const status = hostControls.status();
+      if (ram) status.ram = relay?.status() ?? { running: false, capacityBytes: ram.capacityBytes };
+      return status;
+    },
     setLimits(l) { hostControls.setLimits(l); },
   };
 }
@@ -192,10 +238,11 @@ async function cli() {
     return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
   };
   const flag = (name) => args.includes(`--${name}`);
+  const ram = readRamOptions(args);
   // TLS trust for self-signed / custom-CA coordinators (local demos).
   const caArg = (() => { const i = args.indexOf('--ca'); return i >= 0 && args[i + 1] ? args[i + 1] : (process.env.GW_TLS_CA || ''); })();
   const insecure = flag('insecure') || process.env.GW_TLS_INSECURE === '1' || process.env.GW_TLS_INSECURE === 'true';
-  if (caArg) {
+  if (!ram && caArg) {
     try {
       const raw = fs.readFileSync(path.resolve(caArg), 'utf8');
       const matches = raw.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
@@ -203,16 +250,24 @@ async function cli() {
       tls.setDefaultCACertificates([...tls.rootCertificates, ...certs]);
     } catch (e) { console.error('Failed to load CA file:', redactString(e.message)); process.exit(1); }
   }
-  if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-  const coordinator = opt('coordinator', process.env.GW_COORDINATOR || 'http://127.0.0.1:3000');
+  if (!ram && insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const coordinator = ram?.coordinator ?? opt('coordinator', process.env.GW_COORDINATOR || 'http://127.0.0.1:3000');
   const credsPath = opt('creds', path.resolve(process.cwd(), 'data', 'worker-creds.json'));
   let creds = null;
-  if (!flag('register') && fs.existsSync(credsPath)) {
-    try { creds = JSON.parse(fs.readFileSync(credsPath, 'utf8')); } catch { creds = null; }
+  if ((ram || !flag('register')) && fs.existsSync(credsPath)) {
+    try { creds = JSON.parse(fs.readFileSync(credsPath, 'utf8')); }
+    catch { if (ram) throw new Error('Cannot read RAM worker credentials'); }
+    if (ram) checkRamCredentials(creds, coordinator);
+    if (flag('register')) creds = null;
+  }
+  if (ram && flag('status')) {
+    console.log(JSON.stringify({ ram: { running: false, capacityBytes: ram.capacityBytes } }, null, 2));
+    return;
   }
   if (!creds) {
     const hw = await detectHardware();
-    const cats = opt('categories', '') ? opt('categories', '').split(',').map((s) => s.trim()).filter(Boolean) : await onlineCategories();
+    const cats = opt('categories', '') ? opt('categories', '').split(',').map((s) => s.trim()).filter(Boolean)
+      : ram?.only ? ['compute'] : await onlineCategories();
     const info = {
       name: opt('name', hw.hostname || 'worker'),
       cpuCores: hw.cpuCores,
@@ -224,14 +279,17 @@ async function cli() {
       maxCpuPct: Number(opt('cpu-pct', 50)),
       maxConcurrent: Number(opt('max-concurrent', 1)),
     };
-    const registered = await registerWorkerAt(coordinator, info);
+    const registered = await registerWorkerAt(coordinator, info, ram?.fetchImpl);
     creds = { workerId: registered.id, token: registered.token, tokenExpiresAt: registered.tokenExpiresAt ?? null, privateKey: registered.privateKey, coordinator };
+    if (ram) checkRamCredentials(creds, coordinator);
     fs.mkdirSync(path.dirname(credsPath), { recursive: true });
     fs.writeFileSync(credsPath, JSON.stringify(creds, null, 2), { mode: 0o600 });
     console.log(`Registered worker ${registered.id} (${info.name}); credentials saved to ${credsPath}`);
   }
   const worker = createWorker({
     coordinator,
+    ram,
+    onRamReady: id => console.log(`RAM provider ${id} ready`),
     workerId: creds.workerId,
     token: creds.token,
     tokenExpiresAt: creds.tokenExpiresAt || null,
@@ -256,15 +314,17 @@ async function cli() {
     console.log(JSON.stringify(worker.hostStatus(), null, 2));
     process.exit(0);
   }
-  const shutdown = async () => {
+  let shutdownPromise;
+  const shutdown = () => {
+    if (shutdownPromise) return;
     console.log('Stopping worker (emergency stop)...');
-    await worker.stop();
-    process.exit(0);
+    shutdownPromise = worker.stop().then(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   console.log(`Worker ${creds.workerId} connected to ${coordinator}. Press Ctrl+C to stop.`);
   const final = await worker.start();
+  if (shutdownPromise) await shutdownPromise;
   console.log(`Worker stopped. Done: ${final.tasksDone}, failed: ${final.tasksFailed}`);
   process.exit(0);
 }
