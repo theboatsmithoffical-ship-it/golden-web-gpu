@@ -59,9 +59,13 @@ paths, host pointers or instructions to access another process's memory.
   across restarts. Sign each retry with a fresh nonce; replay prevention alone
   does not establish whether an earlier mutation completed.
 - `leases.rs` checks the allocation's principal, job, current lease version and
-  expiry before granting access. `objects.rs` bounds byte ranges within objects,
-  checks generations and charges staged and committed bytes against quota. A
-  partial upload is not a published object. IDs and offsets are scoped names and
+  expiry before granting access. New reservations require a free lease slot
+  independently of byte headroom and memory pressure.
+- `objects.rs` checks ranges and generations and limits live, pending and deleted
+  IDs together to `min(quotaBytes, 4096)` per allocation. Before staging each
+  chunk, it checks that the original object, bytes staged for other uploads and
+  the full upload fit together. All committed and staged bytes count against quota.
+  A partial upload is not a published object. IDs and offsets are scoped names and
   positions within an allocation, never addresses in host RAM.
 - `engine.mjs` launches an absolute executable path without a shell, with a minimal
   environment and private stdio. It checks reply lengths, boot and command IDs.
@@ -77,10 +81,14 @@ verification, fail closed. Reconcile uncertain writes before retrying. If policy
 permits, recompute locally from a trusted source; never silently downgrade TLS or
 authentication, spill to disk or redirect data to an unapproved provider.
 
-To pause contributions, stop the RAM worker and confirm the engine has exited.
-A signed `bye` can signal voluntary withdrawal; do not depend on its delivery.
-Restart only with approved limits and credentials, treating old allocations as
-lost. To rotate requester access, stop the coordinator, replace or remove the
+Pausing or disconnecting the host, lowering CPU, RAM, bandwidth or concurrency
+limits, or reaching the end of a scheduled window can revoke RAM. A worker
+launched with private owner IPC also shuts down on `gw-ram-stop` or channel loss.
+Confirm the engine has exited; delivery of a signed `bye` is best effort.
+Treat old allocations as lost. `resume()` affects only compute; sharing RAM
+again requires a worker restart with approved limits and credentials.
+
+To rotate requester access, stop the coordinator, replace or remove the
 grant and restart: the file is read at initialization. For worker key rotation,
 stop the worker, withdraw the old identity from service and re-enroll over verified
 HTTPS before restarting. Rotating a bearer token does not revoke a signing key.
