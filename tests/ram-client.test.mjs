@@ -19,7 +19,7 @@ function requester(t, reply) {
   const request = t.mock.method(https, 'request', (_, options, respond) => new Writable({
     write(raw, encoding, done) {
       const { header, bytes } = decodeFrame(raw);
-      calls.push({ header, bytes, raw, nonce: options.headers['x-gw-nonce'] });
+      calls.push({ header, bytes, raw, path: options.path, nonce: options.headers['x-gw-nonce'] });
       const response = reply(header, bytes);
       if (response === null) return done(Object.assign(new Error('Lost acknowledgement'), { code: 'ECONNRESET' }));
       const frame = encodeFrame({ ok: true, result: response.result }, response.bytes);
@@ -38,6 +38,32 @@ function requester(t, reply) {
   t.after(() => client.close());
   return { client, calls };
 }
+
+test('bindCheckpoint retries send the same lease-only binding on the requester route', async t => {
+  const result = { bound: true, computeJobId: 'compute_1' };
+  const { client, calls } = requester(t, () => ({ result }));
+  const args = { ...ref, computeJobId: 'compute_1', requestId: 'bind_1', bytes: 4096, workerId: 'w', jobId: 'ignored' };
+  assert.deepEqual(await client.bindCheckpoint(args), result);
+  await client.bindCheckpoint(args);
+  assert.equal(calls[0].path, '/api/ram/v1/request/key');
+  assert.deepEqual(calls[0].header, {
+    op: 'bindCheckpoint', computeJobId: 'compute_1', allocationId: 'a', bootId: 'b',
+    leaseVersion: 2, requestId: 'bind_1', jobId: 'job',
+  });
+  assert.equal(calls[0].bytes.length, 0);
+  assert.deepEqual(calls[1].raw, calls[0].raw);
+  assert.notEqual(calls[1].nonce, calls[0].nonce);
+});
+
+test('bindCheckpoint rejects a mismatched job, unsuccessful binding or unexpected bytes', async t => {
+  const result = { bound: true, computeJobId: 'compute_1' };
+  const replies = [{ result: { ...result, computeJobId: 'other' } }, { result: { ...result, bound: false } },
+    { result, bytes: Buffer.alloc(32) }];
+  const { client } = requester(t, () => replies.shift());
+  while (replies.length) {
+    await assert.rejects(client.bindCheckpoint({ ...ref, computeJobId: 'compute_1' }), unavailable);
+  }
+});
 
 function readPart(source, { offset, length }) {
   const bytes = source.subarray(offset, offset + length);
