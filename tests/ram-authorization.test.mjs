@@ -123,6 +123,17 @@ test('RAM worker verifies each operation and returns its registered row, rejecti
   }
 });
 
+test('RAM worker withdrawal requires a signature for bye and accepts it only once', (t) => {
+  const { db, worker } = fixture(t);
+  const w = registerWorker(db, {}, { workerTokenPepper: 'test' }, NOW);
+  const base = `/api/ram/v1/worker/${w.id}`;
+  const bye = signed(w.privateKey, `${base}/bye`);
+  const poll = signed(w.privateKey, `${base}/poll`);
+  assert.throws(() => worker({ ...poll, url: bye.url }, w.id, FRAME, NOW), UNAUTHORIZED);
+  assert.equal(worker(bye, w.id, FRAME, NOW).id, w.id);
+  assert.throws(() => worker(bye, w.id, FRAME, NOW), UNAUTHORIZED);
+});
+
 test('RAM worker binds HTTPS, operation, bytes and clock with no fallback to a valid bearer token', (t) => {
   const { db, worker } = fixture(t);
   const w = registerWorker(db, {}, { workerTokenPepper: 'test' }, NOW);
