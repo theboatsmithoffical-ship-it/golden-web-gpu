@@ -37,6 +37,16 @@ export function scrubbedEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+// Build a task environment for one runner process.
+function taskEnv(extra, allowNetwork, taskDir) {
+  const env = scrubbedEnv(extra);
+  if (allowNetwork) delete env.GW_NO_NETWORK;
+  env.GW_TASK_DIR = taskDir;
+  return env;
+}
+
+const memoryLimit = (mb) => Math.max(64, Math.floor(mb));
+
 // Whether a container runtime is available.
 let _dockerAvailable;
 export function dockerAvailable() {
@@ -86,23 +96,15 @@ function runProcess({ command, args, cwd, env, payload, timeoutMs, dir, label, o
   });
 }
 
-// Run a task inside a Docker container with resource limits and no network.
-function runInDocker({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, taskDir, allowNetwork = false, env: extraEnv = {} }) {
-  const dir = taskDir || makeTaskDir();
-  const containerName = `gw-task-${randomUUID().slice(0, 12)}`;
-  const image = process.env.GW_DOCKER_IMAGE || 'node:22';
+// Build the hardened Docker command line. Exported so tests can check it without a runtime.
+export function buildDockerArgs({
+  runnerPath, dir, envFile, memoryMb = 256, allowNetwork = false,
+  containerName, image = process.env.GW_DOCKER_IMAGE || 'node:22',
+}) {
+  const mem = memoryLimit(memoryMb);
   const srcDir = path.dirname(runnerPath);
   const runnerFile = path.basename(runnerPath);
-  const env = scrubbedEnv(extraEnv);
-  if (allowNetwork) delete env.GW_NO_NETWORK;
-  env.GW_TASK_DIR = '/task';
-
-  // Use an env file so values do not appear in the docker command line.
-  const envFile = path.join(dir, '.env');
-  fs.writeFileSync(envFile, Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 });
-
-  const mem = Math.max(64, Math.floor(memoryMb));
-  const args = [
+  return [
     'run', '--rm', '-i',
     '--name', containerName,
     '--network', allowNetwork ? 'bridge' : 'none',
@@ -114,10 +116,21 @@ function runInDocker({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, t
     '-w', '/task', '--env-file', envFile,
     image, 'node', `/app/src/${runnerFile}`,
   ];
+}
+
+// Run a task inside a Docker container with resource limits and no network.
+function runInDocker({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, taskDir, allowNetwork = false, env: extraEnv = {} }) {
+  const dir = taskDir || makeTaskDir();
+  const containerName = `gw-task-${randomUUID().slice(0, 12)}`;
+  const env = taskEnv(extraEnv, allowNetwork, '/task');
+
+  // Use an env file so values do not appear in the docker command line.
+  const envFile = path.join(dir, '.env');
+  fs.writeFileSync(envFile, Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 });
 
   return runProcess({
     command: 'docker',
-    args,
+    args: buildDockerArgs({ runnerPath, dir, envFile, memoryMb, allowNetwork, containerName }),
     payload,
     timeoutMs,
     dir,
@@ -129,14 +142,11 @@ function runInDocker({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, t
 // Run a task in a child process (fallback when no container runtime is present).
 function runInProcess({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, taskDir, allowNetwork = false, env: extraEnv = {} }) {
   const dir = taskDir || makeTaskDir();
-  const env = scrubbedEnv(extraEnv);
-  if (allowNetwork) delete env.GW_NO_NETWORK;
-  env.GW_TASK_DIR = dir;
   return runProcess({
     command: process.execPath,
-    args: [`--max-old-space-size=${Math.max(64, Math.floor(memoryMb))}`, runnerPath],
+    args: [`--max-old-space-size=${memoryLimit(memoryMb)}`, runnerPath],
     cwd: dir,
-    env,
+    env: taskEnv(extraEnv, allowNetwork, dir),
     payload,
     timeoutMs,
     dir,
@@ -148,8 +158,7 @@ function runInProcess({ runnerPath, payload, memoryMb = 256, timeoutMs = 60000, 
 // The child-process fallback is NOT container isolation.
 let _fallbackWarned = false;
 export function runSandboxed(opts = {}) {
-  const useDocker = opts.useDocker !== false && process.env.GW_USE_DOCKER !== '0' && dockerAvailable();
-  if (useDocker) return runInDocker(opts);
+  if (process.env.GW_USE_DOCKER !== '0' && dockerAvailable()) return runInDocker(opts);
   if (!_fallbackWarned) {
     _fallbackWarned = true;
     console.warn('[sandbox] No container runtime found; falling back to a child process. This fallback is NOT container isolation.');

@@ -8,6 +8,7 @@ import {
 } from './ledger.mjs';
 import { CATEGORY_BASE, quote, demandFromRatio, HARDWARE_FACTOR, PRIORITY_FACTOR, REWARD_POOL_SHARE, rewardShares } from './pricing.mjs';
 import { runOp, resultHash } from './jobs.mjs';
+import { logAudit } from './audit.mjs';
 
 export const CATEGORY_OPS = {
   compute: ['sha256_iter', 'mandelbrot'],
@@ -66,6 +67,7 @@ export function registerWorker(db, input, cfg, now = Date.now(), owner = null) {
     maxCpuPct, maxConcurrent, Math.max(0, Math.floor(Number(input?.bandwidthKbps ?? 0))),
     input?.allowOnBattery ? 1 : 0, now, now, owner ? String(owner).slice(0, 64) : null,
     gpus ? JSON.stringify(gpus).slice(0, 4000) : null, publicPem);
+  logAudit(db, { actor: owner || 'worker', action: 'worker.register', subject: id, detail: { name, categories }, now });
   return { id, token, name, publicKey: publicPem, privateKey: privatePem, tokenExpiresAt };
 }
 
@@ -124,6 +126,7 @@ export function rotateWorkerToken(db, workerId, token, cfg, now = Date.now(), op
   const expiresAt = ttlMs > 0 ? now + ttlMs : null;
   db.prepare('UPDATE workers SET token_hash = ?, token_expires_at = ? WHERE id = ?')
     .run(hashToken(nextToken, cfg), expiresAt, workerId);
+  logAudit(db, { actor: `worker:${workerId}`, action: 'worker.token_rotate', subject: workerId, detail: { expiresAt }, now });
   return { token: nextToken, tokenExpiresAt: expiresAt };
 }
 
@@ -234,8 +237,18 @@ export function submitJob(db, req, cfg, now = Date.now()) {
   const escrow = `job:${id}`;
   const priority = req?.priority ?? 'normal';
   if (!(priority in PRIORITY_FACTOR)) throw bad('priority must be normal or high');
+  const submitKey = req?.idempotencyKey ? `submit:${requester}:${String(req.idempotencyKey).slice(0, 128)}` : null;
 
   return withTx(db, () => {
+    if (submitKey) {
+      const prior = getIdempotencyKey(db, submitKey);
+      if (prior?.result) {
+        const saved = JSON.parse(prior.result);
+        const existing = getJob(db, saved.jobId);
+        if (existing) return { ...existing, quote: saved.quote };
+      }
+      beginIdempotencyKey(db, submitKey, `requester:${requester}`, now);
+    }
     ensureAccount(db, requester, 'user');
     ensureAccount(db, escrow, 'escrow', `Escrow for ${id}`);
     if (balance(db, requester) < q.total) {
@@ -259,6 +272,8 @@ export function submitJob(db, req, cfg, now = Date.now()) {
         insertTask.run('task_' + randomBytes(6).toString('hex'), id, unit, replica, category, JSON.stringify(req.spec), specHash, q.rewardPerReplica, now, deadline);
       }
     }
+    if (submitKey) completeIdempotencyKey(db, submitKey, { jobId: id, quote: q }, now);
+    logAudit(db, { actor: requester, action: 'job.submit', subject: id, detail: { category, units: q.units, replicas: q.replicas, idempotencyKey: req?.idempotencyKey || null }, now });
     return { ...getJob(db, id), quote: q };
   });
 }
@@ -555,6 +570,7 @@ function evaluateUnit(db, job, unit, cfg, now) {
       postEntry(db, { txId, from: escrow, to: job.requester, amount: job.cost_per_unit, kind: 'job_refund', memo: `Refund ${outcome} unit ${unit} of ${job.id}`, idempotencyKey: leg('refund'), now });
     }
     completeIdempotencyKey(db, settleKey, { outcome, canonicalHash, winners: winners.map((w) => w.worker_id) }, now);
+    logAudit(db, { actor: 'system', action: 'settlement.apply', subject: `${job.id}#${unit}`, detail: { outcome, winners: winners.map((w) => w.worker_id) }, now });
     finalizeJob(db, job.id, cfg, now);
   };
 
@@ -736,6 +752,7 @@ export function cancelJob(db, jobId, requester, now = Date.now()) {
       completeIdempotencyKey(db, cancelKey, { outcome: 'cancelled' }, now);
     }
     finalizeJobCancelled(db, JobRow(db, jobId), now);
+    logAudit(db, { actor: requester, action: 'job.cancel', subject: jobId, detail: null, now });
     return getJob(db, jobId);
   });
 }
@@ -746,6 +763,34 @@ function finalizeJobCancelled(db, job, now) {
   const verified = db.prepare(`SELECT COUNT(*) AS c FROM verifications WHERE job_id = ? AND outcome IN ('verified','single_verified')`).get(job.id).c;
   const status = Number(verified) === job.units ? 'completed' : Number(verified) > 0 ? 'partial' : 'cancelled';
   db.prepare('UPDATE jobs SET status = ?, completed_at = ?, error = ? WHERE id = ?').run(status, now, 'Cancelled by requester', job.id);
+}
+
+// Worker owner withdraws earned credits from the worker account to their own account.
+export function withdrawWorkerEarnings(db, workerId, requester, { amountMicro = null, idempotencyKey = null } = {}, now = Date.now()) {
+  const worker = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId);
+  if (!worker) throw bad('Worker not found', 'NOT_FOUND');
+  if (!worker.owner_id || worker.owner_id !== requester) throw bad('Only the worker owner can withdraw', 'FORBIDDEN');
+  const acct = `worker:${workerId}`;
+  const key = idempotencyKey ? `withdraw:${workerId}:${String(idempotencyKey).slice(0, 128)}` : null;
+  return withTx(db, () => {
+    if (key) {
+      const prior = getIdempotencyKey(db, key);
+      if (prior?.result) return JSON.parse(prior.result);
+      beginIdempotencyKey(db, key, acct, now);
+    }
+    const available = balance(db, acct);
+    const amount = amountMicro === null || amountMicro === undefined ? available : Math.floor(Number(amountMicro));
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw bad('Withdrawal amount must be a positive integer', 'BAD_REQUEST');
+    if (amount > available) throw bad('Insufficient worker balance', 'INSUFFICIENT_FUNDS');
+    const txId = postEntry(db, {
+      from: acct, to: requester, amount, kind: 'worker_payout', memo: `Payout from ${workerId}`,
+      idempotencyKey: key ? `${key}:transfer` : null, now,
+    });
+    const result = { workerId, to: requester, amountMicro: amount, txId, balanceMicro: balance(db, acct) };
+    if (key) completeIdempotencyKey(db, key, result, now);
+    logAudit(db, { actor: requester, action: 'worker.withdraw', subject: workerId, detail: { amountMicro: amount, txId }, now });
+    return result;
+  });
 }
 
 // Public marketplace snapshot: workers (no private tokens) + pricing + demand.

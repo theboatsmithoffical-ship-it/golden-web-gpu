@@ -1,0 +1,19 @@
+name: Docker sandbox
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  docker-sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: docker version
+      - run: docker build -t golden-web-runner:ci -f docker/runner.Dockerfile .
+      - run: node scripts/docker-sandbox-check.mjs
+        env:
+          GW_DOCKER_IMAGE: golden-web-runner:ci

@@ -13,8 +13,9 @@ import { ensureAccount, balance, claimAllowance, history, TREASURY, toCredits, A
 import {
   registerWorker, heartbeat, setWorkerStatus, listWorkers, demandSnapshot, quoteJob, submitJob,
   getJob, listJobs, claimTask, completeTask, failTask, recoverSettlements, cancelJob, marketplace,
-  verifyWorkerRequest, rotateWorkerToken,
+  verifyWorkerRequest, rotateWorkerToken, reconcileSettlements, withdrawWorkerEarnings,
 } from './network.mjs';
+import { listAudit } from './audit.mjs';
 import { chat, status as modelStatus, MODES } from './models.mjs';
 import { buildAnalytics } from './analytics.mjs';
 import { AGENTS, startRun, decideStep, getRun, listRuns } from './agents.mjs';
@@ -181,6 +182,18 @@ export function createServer({ db, cfg, env = process.env }) {
     if (m === 'GET' && p === '/api/status') {
       return send(res, 200, { name: 'Golden Web', version: '0.1.0', time: Date.now(), demand: demandSnapshot(db) });
     }
+    if (m === 'GET' && p === '/api/health') {
+      const settlement = reconcileSettlements(db);
+      return send(res, settlement.ok ? 200 : 503, {
+        ok: settlement.ok,
+        time: Date.now(),
+        demand: demandSnapshot(db),
+        settlement,
+      });
+    }
+    if (m === 'GET' && p === '/api/audit') {
+      return send(res, 200, { entries: listAudit(db, url.searchParams.get('limit')) });
+    }
     if (m === 'GET' && p === '/api/dashboard') return send(res, 200, dashboard(user));
     if (m === 'GET' && p === '/api/analytics') {
       const minutes = Number(url.searchParams.get('minutes') || 60);
@@ -203,6 +216,17 @@ export function createServer({ db, cfg, env = process.env }) {
     }
     if (m === 'GET' && p === '/api/notes') {
       return send(res, 200, { notes: db.prepare('SELECT * FROM notes ORDER BY id DESC LIMIT 50').all() });
+    }
+
+    const withdrawMatch = p.match(/^\/api\/workers\/([\w-]+)\/withdraw$/);
+    if (m === 'POST' && withdrawMatch) {
+      const body = await readJson(req);
+      try {
+        return send(res, 200, withdrawWorkerEarnings(db, withdrawMatch[1], user, body, Date.now()));
+      } catch (e) {
+        const status = e.code === 'NOT_FOUND' ? 404 : e.code === 'FORBIDDEN' ? 403 : e.code === 'INSUFFICIENT_FUNDS' ? 402 : 400;
+        throw new HttpError(status, e.message, e.code);
+      }
     }
 
     // ---- marketplace / pricing / jobs ----

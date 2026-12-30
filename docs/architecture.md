@@ -94,12 +94,14 @@ Ledger entries are append-only from the application's point of view. Verificatio
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/status`, `GET /api/dashboard` | health, balance, flow, demand, workers, jobs |
+| `GET /api/status`, `GET /api/health`, `GET /api/dashboard` | health and settlement reconciliation, balance, flow, demand, workers, jobs |
+| `GET /api/audit` | recent audit log entries |
 | `POST /api/allowance/claim` | claim the one-time welcome allowance |
 | `GET /api/ledger`, `GET /api/notes` | wallet history, saved notes |
 | `GET /api/marketplace`, `GET /api/workers` | pricing, demand, public worker list |
 | `POST /api/quote`, `POST /api/jobs`, `GET /api/jobs[/:id]`, `POST /api/jobs/:id/cancel` | pricing and job lifecycle |
-| `POST /api/workers/register`, `/api/workers/:id/{heartbeat,status,claim}`, `/api/workers/:id/tasks/:tid/{result,fail}` | worker protocol (Bearer token) |
+| `POST /api/workers/register`, `/api/workers/:id/{heartbeat,status,claim,token/rotate}`, `/api/workers/:id/tasks/:tid/{result,fail}` | worker protocol (signed request or Bearer token) |
+| `POST /api/workers/:id/withdraw` | worker owner withdraws earned credits to their account |
 | `GET /api/ai/providers`, `POST /api/ai/chat`, `GET /api/ai/conversations[/:id]` | AI routing and history |
 | `GET /api/agents`, `POST /api/agents/run`, `GET /api/agents/runs[/:id]`, `POST /api/agents/runs/:id/steps/:idx/decision` | agents and approvals |
 | `GET /api/mcp`, `GET /api/mcp/tools`, `POST /api/mcp/kill`, `POST /api/mcp/reset` | MCP servers: shows configuration, lists tools, kill switch, reset |

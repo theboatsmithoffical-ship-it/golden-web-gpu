@@ -208,6 +208,16 @@ CREATE TABLE IF NOT EXISTS metric_samples (
   utilization_pct REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_metric_samples_created ON metric_samples(created_at);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  subject TEXT,
+  detail TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 `;
 
 export function openDb(file = 'data/goldenweb.db') {
