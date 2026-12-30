@@ -19,21 +19,21 @@ export function checkpointWorkerFetch(coordinator, ca) {
   }
   new X509Certificate(ca);
   const origin = new URL(coordinator).origin;
-  return async (url, { method, headers, body }) => {
+  return async (url, { method, headers, body, timeoutMs = 10_000 }) => {
     const dest = new URL(url);
     if (dest.origin !== origin || dest.username || dest.password || !dest.pathname.startsWith('/api/workers/')) {
       throw new Error('Unexpected checkpoint worker endpoint');
     }
     const res = await new Promise((resolve, reject) => {
       const req = request(dest, {
-        method, headers, ca, rejectUnauthorized: true, minVersion: 'TLSv1.2', signal: AbortSignal.timeout(10_000),
+        method, headers, ca, rejectUnauthorized: true, minVersion: 'TLSv1.2', signal: AbortSignal.timeout(Math.min(10_000, timeoutMs)),
       }, resolve);
       req.on('error', reject);
       req.end(body);
     });
     if (res.statusCode < 200 || res.statusCode >= 300) {
       res.destroy(); // Never follow a redirect or echo a coordinator's error body.
-      throw new Error(`Worker request failed (HTTP ${res.statusCode})`);
+      throw Object.assign(new Error(`Worker request failed (HTTP ${res.statusCode})`), { status: res.statusCode });
     }
     const chunks = [];
     let length = 0;
@@ -44,6 +44,32 @@ export function checkpointWorkerFetch(coordinator, ca) {
     }
     return new Response(Buffer.concat(chunks, length), { status: res.statusCode });
   };
+}
+
+// A lease is issued during the claim. Counting from the local send time is
+// conservative without relying on synchronized clocks. Reserve up to 2s for I/O.
+export function checkpointDeadlines(claimStarted, leaseSeconds, timeoutMs) {
+  if (!Number.isFinite(leaseSeconds) || leaseSeconds <= 0) return null;
+  const leaseMs = Math.floor(leaseSeconds * 1000);
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 2) return null;
+  const computeMs = leaseMs - Math.min(2_000, Math.ceil(leaseMs / 5));
+  return { computeBy: claimStarted + Math.min(timeoutMs, 60_000, computeMs), reportBy: claimStarted + leaseMs };
+}
+
+// The coordinator can acknowledge an identical completed result for this same
+// live attempt. Re-sign once on transport loss, never on a deterministic refusal.
+export async function reportCheckpointResult(reportBy, send) {
+  for (let tries = 2; tries > 0; tries--) {
+    const left = Math.floor(reportBy - performance.now());
+    if (left < 1) throw new Error('Checkpoint lease expired before result acknowledgment');
+    try {
+      return await send(Math.ceil(left / tries));
+    } catch (err) {
+      const transient = [408, 502, 503, 504].includes(err.status) ||
+        ['ABORT_ERR', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ERR_STREAM_PREMATURE_CLOSE'].includes(err.code);
+      if (!transient || tries === 1) throw err;
+    }
+  }
 }
 
 export async function openCheckpointWorker({ coordinator, ca, privateKey, workerId, runnerPath, memoryMb, timeoutMs, log }) {
@@ -57,18 +83,16 @@ export async function openCheckpointWorker({ coordinator, ca, privateKey, worker
   const transport = createRamTransport({ coordinator, ca, privateKey });
   const path = `/api/ram/v1/worker/${workerId}/checkpoint`;
 
-  async function execute({ task, job }, ordinary) {
+  async function execute({ task, job }, ordinary, deadline) {
     const { id: taskId, attempt } = task;
     const iterations = sha256CheckpointIterations(job.spec);
-    if (!iterations || !['compute', 'hash'].includes(job.category) || task.unit !== 0 || task.replica !== 0 ||
-        task.tiebreak || (job.units ?? 1) !== 1 || (job.replicas ?? 1) !== 1) return ordinary();
-
-    const deadline = performance.now() + timeoutMs;
     function remaining() {
       const ms = Math.floor(deadline - performance.now());
       if (ms < 1) throw new Error('Checkpoint task timed out');
       return ms;
     }
+    if (!iterations || !['compute', 'hash'].includes(job.category) || task.unit !== 0 || task.replica !== 0 ||
+        task.tiebreak || (job.units ?? 1) !== 1 || (job.replicas ?? 1) !== 1) return ordinary(remaining());
     // Leave most of the budget for compute if the checkpoint service stalls.
     const transfer = (header, bytes) => transport.post(path, header, bytes, {
       timeoutMs: Math.max(1, Math.min(5_000, Math.floor(remaining() / 4))),
