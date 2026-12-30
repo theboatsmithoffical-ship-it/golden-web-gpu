@@ -8,8 +8,10 @@ const now = 1_800_000_000_000;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const reserve = { op: 'reserve', jobId: 'job', requestId: 'first', bytes: 80, ttlMs: 30_000 };
 
+let nextReportSeq = 1;
 function sample(reservedBytes = 0, overrides = {}) {
   return {
+    reportSeq: nextReportSeq++,
     sampledAt: now, capacityBytes: 100, reservedBytes, usedBytes: 0, stagedBytes: 0,
     pressure: false, pressurePct: 20, contributableBytes: 100 - reservedBytes,
     hostUsedBytes: 200, availableBytes: 800, totalBytes: 1000, swapUsedBytes: null,
@@ -122,9 +124,9 @@ test('object generations, read ranges and usage change only with validated worke
 
 test('placement uses fresh independent telemetry, honors a target and rechecks pressure on delivery', t => {
   const { store, begin } = setup(t);
+  store.report('second', 'other', sample(), now, true);
   const pressure = sample(0, { pressure: true, contributableBytes: 0 });
   store.report('worker', 'boot', pressure, now);
-  store.report('second', 'other', sample(), now, true);
   assert.equal(begin({ ...reserve, workerId: 'worker' }).outcome.code, 'PRESSURE');
   const placed = begin({ ...reserve, requestId: 'free' });
   assert.equal(placed.command.workerId, 'second');
@@ -273,6 +275,6 @@ test('failed probes preserve active reservations under pressure while allowing c
   const release = begin({ ...ref, op: 'release', requestId: 'cleanup' });
   store.deliverable(release, now);
   assert.equal(allocation().status, 'active');
-  complete(store, release, { released: true }, { ...failed, reservedBytes: 0 });
+  complete(store, release, { released: true }, { ...failed, reservedBytes: 0, reportSeq: failed.reportSeq + 1 });
   assert.equal(allocation().status, 'released');
 });
