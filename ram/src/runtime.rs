@@ -523,7 +523,7 @@ mod tests {
         engine
     }
 
-    fn send(engine: &mut Engine, mut header: Value, body: &[u8], now: u64) -> Value {
+    fn exchange(engine: &mut Engine, mut header: Value, body: &[u8], now: u64) -> (Value, Vec<u8>) {
         header["bootId"] = "boot".into();
         if header["op"] != "stats" {
             header["principal"] = ID.principal.into();
@@ -536,8 +536,88 @@ mod tests {
             bytes: body.to_vec(),
         };
         let reply = engine.handle(frame, now).unwrap();
-        assert!(reply.bytes.is_empty());
-        serde_json::from_str(&reply.header).unwrap()
+        (serde_json::from_str(&reply.header).unwrap(), reply.bytes)
+    }
+
+    fn send(engine: &mut Engine, header: Value, body: &[u8], now: u64) -> Value {
+        let (reply, bytes) = exchange(engine, header, body, now);
+        assert!(bytes.is_empty());
+        reply
+    }
+
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn writes_require_both_canonical_lowercase_hex_digests() {
+        let mut engine = engine();
+        let mut fields: Fields = serde_json::from_value(json!({"hash":ABC})).unwrap();
+        assert_eq!(fields.checksum("hash"), Some(Sha256::digest(b"abc")));
+        let mut count = 0;
+        for op in ["create", "put", "patch"] {
+            for key in ["chunkSha256", "uploadSha256"] {
+                for bad in [
+                    None,
+                    Some(json!(true)),
+                    Some(json!(ABC.to_ascii_uppercase())),
+                    Some(json!(&ABC[1..])),
+                    Some(json!(format!("{ABC}0"))),
+                    Some(json!("g".repeat(64))),
+                ] {
+                    count += 1;
+                    let mut header = json!({"op":op, "commandId":format!("bad{count}"),
+                        "objectId":"a", "leaseVersion":1, "generation":u64::from(op != "create"),
+                        "uploadId":"u", "totalBytes":3, "offset":0, "chunkOffset":0,
+                        "chunkSha256":ABC, "uploadSha256":ABC});
+                    if let Some(value) = bad {
+                        header[key] = value;
+                    } else {
+                        header.as_object_mut().unwrap().remove(key);
+                    }
+                    assert_eq!(send(&mut engine, header, b"abc", 1)["code"], "INVALID");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ipc_results_distinguish_committed_object_from_returned_slice() {
+        let mut engine = engine();
+        let (store, quota) = engine.leases.get_mut(ID, 0).unwrap();
+        let mut req = Write {
+            op: "create",
+            object_id: "a",
+            generation: 0,
+            upload_id: "u",
+            total_bytes: 3,
+            offset: 0,
+            chunk_offset: 0,
+            chunk_sha256: Some(Sha256::digest(b"a")),
+            upload_sha256: Some(Sha256::digest(b"abc")),
+        };
+        assert_eq!(
+            write_command(store, req, b"a", quota, 1).unwrap(),
+            json!({"published":false, "uploadId":"u", "nextOffset":1})
+        );
+        req.chunk_offset = 1;
+        req.chunk_sha256 = Some(Sha256::digest(b"bc"));
+        assert_eq!(
+            write_command(store, req, b"bc", quota, 2).unwrap(),
+            json!({"published":true, "objectId":"a", "generation":1, "sizeBytes":3, "objectSha256":ABC})
+        );
+
+        let meta = json!({"op":"metadata", "commandId":"m", "objectId":"a", "leaseVersion":1});
+        let reply = send(&mut engine, meta, &[], 3);
+        assert_eq!(reply["result"]["objectSha256"], ABC);
+        assert!(reply["result"].get("chunkSha256").is_none());
+        let get = json!({"op":"get", "commandId":"g", "objectId":"a", "leaseVersion":1,
+            "generation":1, "offset":1, "length":1});
+        let (reply, bytes) = exchange(&mut engine, get, &[], 4);
+        assert_eq!(bytes, b"b");
+        assert_eq!(reply["result"]["objectSha256"], ABC);
+        assert_eq!(
+            reply["result"]["chunkSha256"],
+            format!("{:x}", Sha256::digest(b"b"))
+        );
     }
 
     #[test]
@@ -653,6 +733,8 @@ mod tests {
             total_bytes: 2,
             offset: 0,
             chunk_offset: 0,
+            chunk_sha256: Some(Sha256::digest(b"x")),
+            upload_sha256: Some(Sha256::digest(b"xy")),
         };
         store.write(write, b"x", quota, 0).unwrap();
         let stats = json!({"op":"stats", "commandId":"sample"});
@@ -674,7 +756,9 @@ mod tests {
         let mut engine = engine();
         engine.sample = unsafe_sample;
         let write = json!({"op":"create", "commandId":"w", "objectId":"a", "leaseVersion":1,
-            "generation":0, "uploadId":"u", "totalBytes":2, "offset":0, "chunkOffset":0});
+            "generation":0, "uploadId":"u", "totalBytes":2, "offset":0, "chunkOffset":0,
+            "chunkSha256":format!("{:x}", Sha256::digest(b"a")),
+            "uploadSha256":format!("{:x}", Sha256::digest(b"ab"))});
         assert_eq!(
             send(&mut engine, write.clone(), b"a", 1)["code"],
             "PRESSURE"
