@@ -366,3 +366,115 @@ fn object_command(store: &mut ObjectStore, object_id: &str, op: &str, mut fields
     result["length"] = length.into();
     Ok((result, bytes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Identity<'static> = Identity {
+        principal: "alice",
+        job_id: "job",
+        allocation_id: "alloc",
+        lease_version: 1,
+    };
+
+    // Seed a live lease directly so tests never depend on the host's free RAM.
+    // A disabled admission policy still permits reads and cleanup.
+    fn engine() -> Engine {
+        let mut engine = Engine::new("boot".into(), Policy::default(), 2, 300_000);
+        engine.worker_id = Some("worker".into());
+        engine.leases.reserve(ID, 64, 60_000, 0, 64).unwrap();
+        engine
+    }
+
+    fn send(engine: &mut Engine, mut header: Value, body: &[u8], now: u64) -> Value {
+        header["bootId"] = "boot".into();
+        if header["op"] != "stats" {
+            header["principal"] = ID.principal.into();
+            header["jobId"] = ID.job_id.into();
+            header["allocationId"] = ID.allocation_id.into();
+            header["requestId"] = header["commandId"].clone();
+        }
+        let frame = Frame {
+            header: header.to_string(),
+            bytes: body.to_vec(),
+        };
+        let reply = engine.handle(frame, now).unwrap();
+        assert!(reply.bytes.is_empty());
+        serde_json::from_str(&reply.header).unwrap()
+    }
+
+    #[test]
+    fn lost_renewal_ack_has_one_effect_and_only_recovers_the_current_version() {
+        let mut engine = engine();
+        let renew = json!({"op":"renew", "commandId":"first", "leaseVersion":1,
+            "ttlMs":90_000, "newExpiresAt":90_000});
+        let first = send(&mut engine, renew.clone(), &[], 1);
+        assert_eq!(
+            first["result"],
+            json!({"bootId":"boot", "workerId":"worker",
+            "allocationId":"alloc", "leaseVersion":2, "bytes":64, "expiresAt":90_000})
+        );
+        assert_eq!(
+            send(&mut engine, renew.clone(), &[], 2)["result"],
+            first["result"]
+        );
+
+        let mut next = renew.clone();
+        next["newExpiresAt"] = 90_001.into();
+        next["leaseVersion"] = 2.into();
+        assert_eq!(send(&mut engine, next.clone(), &[], 3)["code"], "CONFLICT");
+        next["commandId"] = "second".into();
+        assert_eq!(send(&mut engine, next, &[], 4)["result"]["leaseVersion"], 3);
+        assert_eq!(send(&mut engine, renew, &[], 5)["code"], "STALE");
+    }
+
+    #[test]
+    fn sweeps_reclaim_idle_uploads_and_leases_before_reporting() {
+        let mut engine = engine();
+        let (store, quota) = engine.leases.get_mut(ID, 0).unwrap();
+        let write = Write {
+            op: "create",
+            object_id: "a",
+            generation: 0,
+            upload_id: "u",
+            total_bytes: 2,
+            offset: 0,
+            chunk_offset: 0,
+        };
+        store.write(write, b"x", quota, 0).unwrap();
+        let stats = json!({"op":"stats", "commandId":"sample"});
+        let before = send(&mut engine, stats.clone(), &[], 29_999);
+        assert_eq!(before["result"], json!({}));
+        assert_eq!(before["telemetry"]["stagedBytes"], 1);
+        engine.expire(30_000);
+        let after = send(&mut engine, stats.clone(), &[], 30_000);
+        assert_eq!(after["telemetry"]["stagedBytes"], 0);
+        assert_eq!(after["telemetry"]["reservedBytes"], 64);
+        assert_eq!(
+            send(&mut engine, stats, &[], 60_000)["telemetry"]["reservedBytes"],
+            0
+        );
+    }
+
+    #[test]
+    fn pressure_blocks_writes_but_release_is_available_and_strictly_validated() {
+        let mut engine = engine();
+        let write = json!({"op":"create", "commandId":"w", "objectId":"a", "leaseVersion":1,
+            "generation":0, "uploadId":"u", "totalBytes":2, "offset":0, "chunkOffset":0});
+        assert_eq!(
+            send(&mut engine, write.clone(), b"a", 1)["code"],
+            "PRESSURE"
+        );
+        assert_eq!(send(&mut engine, write, b"b", 2)["code"], "CONFLICT");
+        let release = json!({"op":"release", "commandId":"r", "leaseVersion":1});
+        let mut malformed = release.clone();
+        malformed["commandId"] = "extra".into();
+        malformed["extra"] = Value::Null;
+        assert_eq!(send(&mut engine, malformed, &[], 3)["code"], "INVALID");
+        assert_eq!(engine.leases.reserved(), 64);
+        let done = send(&mut engine, release, &[], 4);
+        assert_eq!(done["result"]["released"], true);
+        assert_eq!(done["telemetry"]["reservedBytes"], 0);
+    }
+}
