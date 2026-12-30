@@ -51,13 +51,27 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS ram_pending ON ram_receipts(worker_id) WHERE outcome IS NULL;
 `;
 
-function sample(t, now) {
+// A delayed report is not a failed command confirmation. The coordinator can
+// keep waiting for the current result without retiring the worker's boot.
+export class ReportSequenceError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+    this.status = statusOf(code);
+  }
+}
+
+function sample(t, now, previous) {
+  // Only signed relay reports carry a sequence; raw engine stats do not.
+  if (!Number.isSafeInteger(t?.reportSeq) || t.reportSeq <= 0) throw new ReportSequenceError('INVALID');
+  if (previous && !(t.reportSeq > previous.reportSeq)) throw new ReportSequenceError('STALE');
   validateTelemetry(t);
   // Extensions are allowed on the wire, but are not part of persisted telemetry.
   const keys = ['capacityBytes', 'reservedBytes', 'usedBytes', 'stagedBytes', 'pressure',
     'totalBytes', 'availableBytes', 'hostUsedBytes', 'contributableBytes', 'swapUsedBytes',
-    'platform', 'arch', 'sampledAt', 'pressurePct'];
+    'platform', 'arch', 'sampledAt', 'pressurePct', 'reportSeq'];
   check(keys.every(key => Object.hasOwn(t, key)));
+  if (previous) check(t.sampledAt >= previous.sampledAt, 'STALE');
   check(t.sampledAt > now - FRESH_MS && t.sampledAt <= now + 60_000, 'STALE');
   return JSON.stringify(Object.fromEntries(keys.map(key => [key, t[key]])));
 }
@@ -136,8 +150,7 @@ export function createRamStore(db, { maxRequesterBytes, maxJobBytes } = {}) {
   }
 
   function updateSample(row, telemetry, now) {
-    const json = sample(telemetry, now);
-    check(telemetry.sampledAt >= JSON.parse(row.telemetry).sampledAt, 'STALE');
+    const json = sample(telemetry, now, JSON.parse(row.telemetry));
     db.prepare(`UPDATE ram_providers SET telemetry=?,last_seen=?,fresh_until=? WHERE worker_id=?`)
       .run(json, now, Math.min(now, telemetry.sampledAt) + FRESH_MS, row.worker_id);
   }
