@@ -1,7 +1,7 @@
 // Isolated job runner. Reads one task from stdin, runs a whitelisted operation
 // (or a local Ollama chat for inference jobs), and writes JSON to stdout.
 // It runs as a child process with a memory cap and a hard timeout.
-import { runOp, resultHash } from './jobs.mjs';
+import { runOp, runSha256Slice } from './jobs.mjs';
 import { redactString } from './redact.mjs';
 
 async function readStdin() {
@@ -38,7 +38,12 @@ async function runInference(job) {
 async function main() {
   const input = JSON.parse(await readStdin());
   let out;
-  if (input.job.category === 'inference') {
+  // This control field exists only on the supervisor's private stdin envelope.
+  // Fields inside job.spec, job or task cannot opt into partial execution.
+  if (Object.hasOwn(input, 'sha256Slice')) {
+    if (!['compute', 'hash'].includes(input.job?.category)) throw new Error('Invalid SHA-256 slice category');
+    out = runSha256Slice(input.job.spec, input.sha256Slice);
+  } else if (input.job.category === 'inference') {
     out = await runInference(input.job);
   } else {
     const r = runOp(input.job.spec);

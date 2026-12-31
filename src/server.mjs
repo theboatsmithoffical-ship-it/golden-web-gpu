@@ -3,10 +3,11 @@
 import http from 'node:http';
 import https from 'node:https';
 import { resolveTls } from './tls.mjs';
+import { createRamCoordinator } from './ram/coordinator.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createPublicKey, randomUUID } from 'node:crypto';
 import { loadConfig } from './config.mjs';
 import { openDb } from './db.mjs';
 import { ensureAccount, balance, claimAllowance, history, TREASURY, toCredits, ALLOWANCE } from './ledger.mjs';
@@ -135,7 +136,10 @@ export function createServer({ db, cfg, env = process.env }) {
     const nonce = req.headers['x-gw-nonce'];
     const token = bearer(req);
     if (!sig && !ts && !nonce) return { token, opts: {} };
-    return { token, opts: { worker: verifyWorkerRequest(db, workerId, method, path, ts, nonce, raw, sig) } };
+    const worker = verifyWorkerRequest(db, workerId, method, path, ts, nonce, raw, sig);
+    const signedRamTls = env.GW_RAM_ENABLED === '1' && req.socket?.encrypted === true &&
+      createPublicKey(worker.public_key).asymmetricKeyType === 'ed25519';
+    return { token, opts: { worker, signedRamTls } };
   }
 
   function dashboard(user) {
@@ -277,7 +281,10 @@ export function createServer({ db, cfg, env = process.env }) {
         const { token, opts } = workerAuth(req, workerId, m, p, raw);
         if (action === 'heartbeat') return send(res, 200, heartbeat(db, workerId, token, cfg, Date.now(), opts));
         if (action === 'status') return send(res, 200, setWorkerStatus(db, workerId, token, cfg, body.status, Date.now(), opts));
-        if (action === 'claim') return send(res, 200, { assignment: claimTask(db, workerId, token, cfg, Date.now(), opts) });
+        if (action === 'claim') {
+          if (opts.signedRamTls && body?.ramCheckpoints === true) opts.ramCheckpoints = true;
+          return send(res, 200, { assignment: claimTask(db, workerId, token, cfg, Date.now(), opts) });
+        }
         if (action === 'token/rotate') return send(res, 200, rotateWorkerToken(db, workerId, token, cfg, Date.now(), opts));
       } catch (e) {
         throw new HttpError(e.code === 'UNAUTHORIZED' ? 401 : 400, e.message, e.code);
@@ -290,6 +297,7 @@ export function createServer({ db, cfg, env = process.env }) {
       const body = parseJson(raw);
       try {
         const { token, opts } = workerAuth(req, workerId, m, p, raw);
+        if (opts.signedRamTls) opts.attempt = body?.attempt;
         if (action === 'result') return send(res, 200, completeTask(db, workerId, token, taskId, body, cfg, Date.now(), opts));
         return send(res, 200, failTask(db, workerId, token, taskId, body.reason, cfg, Date.now(), opts));
       } catch (e) {
@@ -435,6 +443,8 @@ export function createServer({ db, cfg, env = process.env }) {
   const tlsOpts = resolveTls(cfg, env);
   const requestHandler = async (req, res) => {
     try {
+      // The signed binary request must reach the RAM handler before JSON parsing.
+      if (req.url.startsWith('/api/ram/') && await ram.handle(req, res)) return;
       await route(req, res);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
@@ -446,6 +456,15 @@ export function createServer({ db, cfg, env = process.env }) {
   const server = tlsOpts
     ? https.createServer(tlsOpts, requestHandler)
     : http.createServer(requestHandler);
+  const ram = createRamCoordinator({ db, cfg, env, tlsOpts });
+  if (env.GW_RAM_ENABLED === '1') {
+    // 'close' fires only after active responses finish. Wake long polls first.
+    const close = server.close;
+    server.close = function (...args) {
+      ram.close();
+      return close.apply(this, args);
+    };
+  }
 
   const timer = setInterval(() => {
     try { recoverSettlements(db, Date.now(), cfg); } catch (e) { console.error('[sweep]', redactString(e.message)); }
@@ -453,6 +472,7 @@ export function createServer({ db, cfg, env = process.env }) {
   timer.unref?.();
   server.on('close', () => {
     clearInterval(timer);
+    ram.close();
     try { mcp.toolIntegration?.close?.(); } catch { /* ignore */ }
   });
   return server;

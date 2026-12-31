@@ -6,6 +6,9 @@
 
 import { detectCpu, cpuUtilization, availableCapacity } from './cpu.mjs';
 import { detectGpus } from './gpu.mjs';
+import { mibBytes, taskResources } from './ram/admission.mjs';
+
+export const WORKER_TTL_MS = 30_000;
 
 // Build a unified resource profile for a node.
 export async function nodeProfile() {
@@ -15,38 +18,47 @@ export async function nodeProfile() {
     cpu,
     gpus,
     utilization: util,
+    lastSeen: Date.now(),
     capacity: availableCapacity(cpu, util),
     backends: [...new Set(['cpu', ...gpus.map((g) => g.backend)])],
   };
 }
 
-// Decide where to run a task: 'cpu', 'gpu', 'cpu+gpu', or null if no fit.
-// task: { category, hardware, minCpuCores, minVramMb, minRamMb, requireGpu }
-export function chooseBackend(profile, task = {}) {
-  const t = task || {};
-  const cpuOk = (profile.cpu.physicalCores || 0) >= (t.minCpuCores || 1);
-  const ramOk = (profile.cpu.freeRamMb || 0) >= (t.minRamMb || 0);
-  const gpu = profile.gpus.find((g) => (g.vramMb || 0) >= (t.minVramMb || 0));
-  const gpuOk = !!gpu;
+// Both local discovery and coordinator workerProfile snapshots use this gate.
+// Every backend needs host cores and local RAM, even a dedicated GPU job.
+export function chooseBackend(profile, task = {}, now = Date.now()) {
+  if (!profile || !task || profile.ramOnly || profile.online === false || profile.pressure ||
+      (profile.status !== undefined && profile.status !== 'online') ||
+      (profile.lastSeen !== undefined && !(now - profile.lastSeen <= WORKER_TTL_MS)) ||
+      (profile.freshUntil !== undefined && !(now < profile.freshUntil)) ||
+      (profile.capacity !== undefined && (!Number.isFinite(profile.capacity) || profile.capacity <= 0)) ||
+      (profile.activeTasks ?? 0) >= profile.maxConcurrent ||
+      (task.category && profile.categories && !profile.categories.includes(task.category))) return null;
 
-  if (t.hardware === 'gpu') return gpuOk ? 'gpu' : null;
-  if (t.hardware === 'cpu+gpu') return (cpuOk && ramOk && gpuOk) ? 'cpu+gpu' : null;
-  if (t.requireGpu) return gpuOk ? 'gpu' : null;
-  // Prefer local CPU when network cost exceeds benefit (small tasks).
-  if (t.small || t.units === 1) return (cpuOk && ramOk) ? 'cpu' : null;
-  if (cpuOk && ramOk) return 'cpu';
-  if (gpuOk) return 'gpu';
-  return null;
+  const need = taskResources(task, profile.runnerBytes);
+  const cores = profile.cpu?.physicalCores ?? profile.cpuCores;
+  const available = profile.utilization?.freeRamMb ?? profile.cpu?.freeRamMb;
+  const total = profile.cpu?.ramMb ?? profile.ramMb ?? available ?? 0;
+  const local = profile.localBytes ?? Math.min(mibBytes(total), mibBytes(available ?? total));
+  if (!need || !(cores >= need.cores) || !Number.isSafeInteger(local) || local < need.localBytes) return null;
+  if (!need.vramBytes) return 'cpu';
+
+  // Fit one device, never the sum of several boards or shared host memory.
+  const devices = profile.gpus?.length ? profile.gpus : [profile];
+  const fits = devices.some(gpu => mibBytes(gpu?.vramMb) - (profile.vramCommittedBytes ?? 0) >= need.vramBytes);
+  if (!fits) return null;
+  return task.hardware === 'cpu+gpu' ? 'cpu+gpu' : 'gpu';
 }
 
 // Rank nodes for a task by available capacity and fit.
-export function rankNodes(nodes, task = {}) {
+export function rankNodes(nodes, task = {}, now = Date.now()) {
   const scored = [];
   for (const n of nodes) {
-    const backend = chooseBackend(n.profile || n, task);
+    if (!n) continue;
+    const profile = Object.hasOwn(n, 'profile') ? n.profile : n;
+    const backend = chooseBackend(profile, task, now);
     if (!backend) continue;
-    const cap = (n.profile || n).capacity ?? 0;
-    scored.push({ node: n, backend, score: cap });
+    scored.push({ node: n, backend, score: profile.capacity ?? 0 });
   }
   scored.sort((a, b) => b.score - a.score);
   return scored;

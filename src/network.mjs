@@ -9,6 +9,8 @@ import {
 import { CATEGORY_BASE, quote, demandFromRatio, HARDWARE_FACTOR, PRIORITY_FACTOR, REWARD_POOL_SHARE, rewardShares } from './pricing.mjs';
 import { runOp, resultHash } from './jobs.mjs';
 import { logAudit } from './audit.mjs';
+import { chooseBackend, WORKER_TTL_MS } from './scheduler.mjs';
+import { mibBytes, taskResources, workerProfile } from './ram/admission.mjs';
 
 export const CATEGORY_OPS = {
   compute: ['sha256_iter', 'mandelbrot'],
@@ -18,7 +20,6 @@ export const CATEGORY_OPS = {
 };
 
 export const WORKER_CATEGORIES = ['compute', 'hash', 'embedding', 'inference'];
-const WORKER_TTL_MS = 30_000;
 
 const hashToken = (token, cfg) => createHash('sha256').update(`${cfg.workerTokenPepper}:${token}`).digest('hex');
 
@@ -38,8 +39,8 @@ export function registerWorker(db, input, cfg, now = Date.now(), owner = null) {
   if (!(cpuCores >= 1 && cpuCores <= 256)) throw bad('cpuCores must be 1..256');
   const vramMb = Math.floor(Number(input?.vramMb ?? 0));
   if (!(vramMb >= 0 && vramMb <= 1_000_000)) throw bad('vramMb must be 0..1000000');
-  const ramMb = Math.floor(Number(input?.ramMb ?? 0));
-  if (!(ramMb >= 0)) throw bad('ramMb must be >= 0');
+  const ramMb = Number(input?.ramMb ?? 0);
+  if (!Number.isSafeInteger(mibBytes(ramMb))) throw bad('ramMb must be a non-negative integer representable in bytes');
   const maxCpuPct = Math.floor(Number(input?.maxCpuPct ?? 50));
   if (!(maxCpuPct >= 5 && maxCpuPct <= 100)) throw bad('maxCpuPct must be 5..100');
   const maxConcurrent = Math.floor(Number(input?.maxConcurrent ?? 1));
@@ -212,6 +213,7 @@ export function quoteJob(db, req, now = Date.now()) {
 
 function validateSpec(category, spec) {
   if (!spec || typeof spec !== 'object') throw bad('spec is required');
+  if (!taskResources({ spec })) throw bad('Invalid or unsupported compute resource requirements');
   if (category === 'inference') {
     if (typeof spec.prompt !== 'string' || !spec.prompt.trim()) throw bad('inference spec requires a prompt');
     if (spec.prompt.length > 8000) throw bad('prompt too long (max 8000 chars)');
@@ -334,31 +336,16 @@ export function listJobs(db, { requester, limit = 50 } = {}) {
 // Scheduling and leases
 // ---------------------------------------------------------------------------
 
-function workerHasCapacity(db, worker, now) {
-  if (worker.status !== 'online') return false;
-  if (now - worker.last_seen > WORKER_TTL_MS) return false;
-  const active = db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE worker_id = ? AND status = 'leased'`).get(worker.id).c;
-  return Number(active) < worker.max_concurrent;
-}
-
-function workerFits(worker, job, spec) {
-  const cats = JSON.parse(worker.categories);
-  if (!cats.includes(job.category)) return false;
-  if (worker.cpu_cores < Number(spec?.minCpuCores ?? 1)) return false;
-  if (job.hardware === 'gpu' && worker.vram_mb < Number(spec?.minVramMb ?? 1024)) return false;
-  if (job.hardware === 'high_mem' && worker.ram_mb < Number(spec?.minRamMb ?? 8192)) return false;
-  if (job.category === 'inference' && !worker.gpu_model && spec?.requireGpu) return false;
-  return true;
-}
-
 // Claim the best available unit for this worker. Returns null when there is no work.
 export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {}) {
-  const worker = authWorker(db, workerId, token, cfg, opts, now);
+  authWorker(db, workerId, token, cfg, opts, now);
   sweep(db, now, cfg); // expire stale leases and resolve finished units first
-  if (!workerHasCapacity(db, worker, now)) return null;
 
   return withTx(db, () => {
+    // Read both slots and byte commitments under the same write lock as the lease.
     const fresh = db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId);
+    const profile = workerProfile(db, fresh, cfg, now);
+    if (!profile || profile.capacity <= 0) return null;
     const candidates = db
       .prepare(
         `SELECT t.*, j.spec AS job_spec, j.hardware AS job_hardware, j.priority AS job_priority,
@@ -368,25 +355,28 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
          ORDER BY (j.priority = 'high') DESC, j.created_at ASC, t.created_at ASC`
       )
       .all();
-    const active = Number(db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE worker_id = ? AND status = 'leased'`).get(workerId).c);
+    const bindings = checkpointBindings(db);
     let chosen = null;
+    let binding;
     for (const t of candidates) {
-      const job = { category: t.category, hardware: t.job_hardware };
-      if (!workerFits(fresh, job, JSON.parse(t.job_spec))) continue;
+      const job = { category: t.category, hardware: t.job_hardware, spec: JSON.parse(t.job_spec) };
+      if (!chooseBackend(profile, job, now)) continue;
       // Redundancy rule: a worker with a live or successful replica of the unit must not take another one.
       // A worker whose task failed a verification check may be used again for a replacement.
       const sameUnit = db.prepare(
         `SELECT 1 FROM tasks WHERE job_id = ? AND unit = ? AND worker_id = ? AND status IN ('leased','completed')`
       ).get(t.job_id, t.unit, workerId);
       if (sameUnit) continue;
+      binding = bindings?.get(t.job_id);
+      if (binding && (opts.ramCheckpoints !== true || !checkpointWorker(binding, workerId, opts))) continue;
       chosen = t;
       break;
     }
     if (!chosen) return null;
 
-    db.prepare(
-      `UPDATE tasks SET status = 'leased', worker_id = ?, attempts = attempts + 1, lease_expires = ? WHERE id = ?`
-    ).run(workerId, now + cfg.leaseSeconds * 1000, chosen.id);
+    const { attempts } = db.prepare(
+      `UPDATE tasks SET status = 'leased', worker_id = ?, attempts = attempts + 1, lease_expires = ? WHERE id = ? RETURNING attempts`
+    ).get(workerId, now + cfg.leaseSeconds * 1000, chosen.id);
     db.prepare(`UPDATE jobs SET status = 'running' WHERE id = ? AND status = 'queued'`).run(chosen.job_id);
     db.prepare('UPDATE workers SET last_seen = ? WHERE id = ?').run(now, workerId);
     return {
@@ -397,7 +387,8 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
         replica: chosen.replica,
         tiebreak: !!chosen.tiebreak,
         category: chosen.category,
-        attempts: chosen.attempts + 1,
+        attempts,
+        ...(binding && { ramCheckpoint: true, attempt: attempts }),
       },
       job: {
         category: chosen.category,
@@ -406,7 +397,7 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
         spec: JSON.parse(chosen.job_spec),
       },
       leaseSeconds: cfg.leaseSeconds,
-      activeOnWorker: active + 1,
+      activeOnWorker: profile.activeTasks + 1,
     };
   });
 }
@@ -414,6 +405,36 @@ export function claimTask(db, workerId, token, cfg, now = Date.now(), opts = {})
 // ---------------------------------------------------------------------------
 // Results, failures, verification, settlement
 // ---------------------------------------------------------------------------
+
+// The optional binding, not a still-live allocation, opts the job into fenced
+// compute. A replacement can recompute even when the provider has lost state.
+function checkpointBindings(db) {
+  if (!db.prepare(`SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ram_checkpoint_bindings'`).get()) return null;
+  return db.prepare('SELECT worker_id FROM ram_checkpoint_bindings WHERE job_id = ?');
+}
+
+function checkpointWorker(binding, workerId, opts) {
+  return opts.signedRamTls === true && opts.worker?.id === workerId && workerId !== binding.worker_id;
+}
+
+function taskForReport(db, workerId, taskId, now, opts, completion) {
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  if (!task) throw bad('Unknown task', 'NOT_FOUND');
+  if (task.worker_id !== workerId) throw bad('Task is not leased to this worker', 'CONFLICT');
+  const binding = checkpointBindings(db)?.get(task.job_id);
+  if (binding) {
+    if (!checkpointWorker(binding, workerId, opts)) throw bad('Signed HTTPS worker required', 'UNAUTHORIZED');
+    if (!Number.isSafeInteger(opts.attempt) || opts.attempt !== task.attempts || !(task.lease_expires > now)) {
+      throw bad('Task attempt is stale or expired', 'CONFLICT');
+    }
+    // A fresh signed retry after a lost response may only acknowledge the same result.
+    if (task.status === 'completed' && completion?.result !== undefined &&
+        (completion.hash === undefined || completion.hash === task.result_hash) &&
+        resultHash(completion.result) === task.result_hash) return task;
+  }
+  if (task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+  return task;
+}
 
 // Server-side oracle: for deterministic built-in ops the coordinator recomputes
 // the result itself. A worker cannot pass by returning a wrong value.
@@ -432,11 +453,10 @@ function verifyDeterministic(category, spec, submitted) {
 }
 
 export function completeTask(db, workerId, token, taskId, payload, cfg, now = Date.now(), opts = {}) {
-  const worker = authWorker(db, workerId, token, cfg, opts, now);
+  authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-    if (!task) throw bad('Unknown task', 'NOT_FOUND');
-    if (task.worker_id !== workerId || task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+    const task = taskForReport(db, workerId, taskId, now, opts, payload);
+    if (task.status === 'completed') return { accepted: true, hash: task.result_hash };
     // Task integrity: the input must match the hash recorded at submission.
     const computedHash = createHash('sha256').update(task.input).digest('hex');
     if (task.input_hash && computedHash !== task.input_hash) throw bad('Task input integrity check failed', 'CONFLICT');
@@ -472,9 +492,7 @@ export function completeTask(db, workerId, token, taskId, payload, cfg, now = Da
 export function failTask(db, workerId, token, taskId, reason, cfg, now = Date.now(), opts = {}) {
   authWorker(db, workerId, token, cfg, opts, now);
   return withTx(db, () => {
-    const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-    if (!task) throw bad('Unknown task', 'NOT_FOUND');
-    if (task.worker_id !== workerId || task.status !== 'leased') throw bad('Task is not leased to this worker', 'CONFLICT');
+    const task = taskForReport(db, workerId, taskId, now, opts);
     db.prepare(`UPDATE tasks SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`)
       .run(String(reason || 'Worker reported failure').slice(0, 300), now, taskId);
     penalizeWorker(db, workerId, 0.9);
@@ -509,12 +527,11 @@ function spawnReplica(db, job, unit, now, tiebreak) {
 
 // True when at least one online worker can still claim a pending replica of this unit.
 // Used before finalizing a verified unit so in-flight/claimable base replicas are not skipped.
-function hasEligibleWorker(db, job, unit, now) {
-  const spec = JSON.parse(job.spec);
+function hasEligibleWorker(db, job, unit, now, cfg) {
+  const task = { category: job.category, hardware: job.hardware, spec: JSON.parse(job.spec) };
   const workers = db.prepare('SELECT * FROM workers').all();
   for (const w of workers) {
-    if (!workerHasCapacity(db, w, now)) continue;
-    if (!workerFits(w, job, spec)) continue;
+    if (!chooseBackend(workerProfile(db, w, cfg, now), task, now)) continue;
     const sameUnit = db.prepare(
       `SELECT 1 FROM tasks WHERE job_id = ? AND unit = ? AND worker_id = ? AND status IN ('leased','completed')`
     ).get(job.id, unit, w.id);
@@ -602,7 +619,7 @@ function evaluateUnit(db, job, unit, cfg, now) {
         const pendingOnly = baseActive.every((t) => t.status === 'pending');
         const graceMs = Math.max(60_000, Number(cfg?.leaseSeconds ?? 45) * 1000 * 2);
         const graceExpired = pendingOnly && baseActive.every((t) => now - Number(t.created_at) >= graceMs);
-        const canStillBeClaimed = pendingOnly && !graceExpired && hasEligibleWorker(db, job, unit, now);
+        const canStillBeClaimed = pendingOnly && !graceExpired && hasEligibleWorker(db, job, unit, now, cfg);
         if (hasLeased || canStillBeClaimed) return;
       }
       const winners = completed.filter((t) => t.result_hash === hash);
@@ -662,20 +679,20 @@ export function sweep(db, now = Date.now(), cfg = { leaseSeconds: 45, maxAttempt
   // An interrupted settlement rolls back its transaction and cannot leave posted ledger rows.
   // Drop any leftover pending marker so the unit can be settled again safely.
   db.prepare(`DELETE FROM idempotency_keys WHERE status = 'pending'`).run();
-  const expired = db.prepare(`SELECT * FROM tasks WHERE status = 'leased' AND lease_expires IS NOT NULL AND lease_expires < ?`).all(now);
-  if (expired.length > 0) {
-    withTx(db, () => {
-      for (const t of expired) {
-        if (t.attempts >= cfg.maxAttempts) {
-          db.prepare(`UPDATE tasks SET status = 'failed', error = 'lease expired', completed_at = ? WHERE id = ?`).run(now, t.id);
-          penalizeWorker(db, t.worker_id, 0.9);
-        } else {
-          db.prepare(`UPDATE tasks SET status = 'pending', worker_id = NULL, lease_expires = NULL WHERE id = ?`).run(t.id);
-          penalizeWorker(db, t.worker_id, 0.97);
-        }
+  // Read expiry under the write lock too: a competing sweep must never release
+  // the charge of a newer attempt or overwrite an already-completed task.
+  withTx(db, () => {
+    const expired = db.prepare(`SELECT * FROM tasks WHERE status = 'leased' AND lease_expires < ?`).all(now);
+    for (const t of expired) {
+      if (t.attempts >= cfg.maxAttempts) {
+        db.prepare(`UPDATE tasks SET status = 'failed', error = 'lease expired', completed_at = ? WHERE id = ?`).run(now, t.id);
+        penalizeWorker(db, t.worker_id, 0.9);
+      } else {
+        db.prepare(`UPDATE tasks SET status = 'pending', worker_id = NULL, lease_expires = NULL WHERE id = ?`).run(t.id);
+        penalizeWorker(db, t.worker_id, 0.97);
       }
-    });
-  }
+    }
+  });
   const jobs = db.prepare(`SELECT * FROM jobs WHERE status IN ('queued','running')`).all();
   for (const job of jobs) {
     for (let unit = 0; unit < job.units; unit++) {
