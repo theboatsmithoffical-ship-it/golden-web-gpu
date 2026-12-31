@@ -112,3 +112,21 @@ See the earlier [instrumented benchmark at `a8eb8f5`](BENCHMARKS.md) and
 [initial stress run at `0372866`](STRESS.md). These short single-host runs do
 not establish sustained performance or physical link bandwidth. The [two-host
 demo, remote benchmark and owner-stop checks](TESTING.md) remain unrun.
+
+## M7 — expanded Windows release checks
+
+At `be20c0e`, `node --test --test-concurrency=2 tests/ram/*.test.mjs` passed **57/57**
+with zero failures or skips. `npm run secret-scan` found no potential secrets.
+The 54 Rust and 138 top-level Node tests passed at `13eebf4`. Production code and
+those two suites were unchanged: **249 passes across separate runs**.
+
+New cases covered controlled slow-reader backpressure over real HTTPS, isolated active sidecar
+loss, a brief provider poll interruption and heartbeat expiry. Three mixed compute-lease/RAM
+churn cycles held results after the compute child exited and settled exactly once each.
+
+[STRESS.md](STRESS.md): `node scripts/ram-stress.mjs --cycles 48 --crashes 3` ran on Windows
+debug loopback at `84bf233` (identical script at `4db59bf`). In 86.489 s through process tree
+exit: 48/48 cycles, 3 recoveries, 0 failures, 342 reads and 1,313 confirmed operations.
+The 587 signed samples (144 during staging) showed a minimum `hostHeadroomBytes` of 1,025,073,153.
+All 54 zero-accounting checks passed, with no residual charges or child handles.
+Separate physical hosts, native Linux/macOS and CI remain unverified.
